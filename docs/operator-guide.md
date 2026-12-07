@@ -2,8 +2,8 @@
 
 This guide walks through the local NoteWitness workflow: create a private
 project, ingest media, run approved local tools, review the results, and export
-them after you authorize the export and acknowledge its loss preview. Every model-generated result stays a machine
-hypothesis until a person accepts it.
+them after you authorize the export and acknowledge its loss preview. Every
+model-generated result stays a machine hypothesis until a person accepts it.
 
 ## Limits at a glance
 
@@ -44,14 +44,17 @@ PYTHONPATH=src python3 -m notewitness transcribe-local \
 ```
 
 Tool paths must be owned by you or root and must not be writable by other
-users. On macOS, tools installed by Homebrew (under `/opt/homebrew` or
-`/usr/local`) are accepted although Homebrew makes some parent directories
-writable by the `admin` group: other administrator accounts on the Mac could
-replace such a tool between NoteWitness's identity check and its launch. The
-tool file and the directory that directly contains it must still not be
-writable by group or others, and the exception never applies when NoteWitness
-runs as root. If a tool is refused, the error names the path that failed the
-check, and `runtime-doctor` lists the reason under `tool_discovery_issues`.
+users.
+
+On macOS, tools installed by Homebrew (under `/opt/homebrew` or `/usr/local`)
+are accepted although Homebrew makes some parent directories writable by the
+`admin` group: other administrator accounts on the Mac could replace such a
+tool between NoteWitness's identity check and its launch. The tool file and the
+directory that directly contains it must still not be writable by group or
+others, and the exception never applies when NoteWitness runs as root.
+
+If a tool is refused, the error names the path that failed the check, and
+`runtime-doctor` lists the reason under `tool_discovery_issues`.
 
 `ingest-media` prints JSON containing the assigned `source_id`. Use that exact
 value in place of `SOURCE_ID_FROM_INGEST` in every later command.
@@ -120,15 +123,18 @@ Durable jobs live in `runs/analysis-jobs.sqlite` and use bounded leases, active
 heartbeats, checkpoints, and up to 64 continuation chunks per stage. On restart,
 the runner replays completed raw chunks from private artifacts instead of
 rerunning them. Raw output written just before a crash advances the next
-checkpoint after a validated replay. Resume refuses changed source, model,
-adapter, runtime, score, or settings identities. The runtime identity hashes
-the NoteWitness analysis-suite coordinator, checkpoint, adapter, protocol,
-identity, and evidence modules and the core analysis validation module
-(`notewitness.core.analysis.analysis`), so an upgrade that changes any of them
-refuses to resume jobs enqueued before it. The analyzer's captured byte
-and filesystem identity is part of the durable fingerprint and is checked
-immediately before and after each stage; a replacement or in-place mutation
-fails the job before it can publish raw output or graph evidence.
+checkpoint after a validated replay.
+
+Resume refuses changed source, model, adapter, runtime, score, or settings
+identities. The runtime identity hashes the NoteWitness analysis-suite
+coordinator, checkpoint, adapter, protocol, identity, and evidence modules and
+the core analysis validation module (`notewitness.core.analysis.analysis`), so
+an upgrade that changes any of them refuses to resume jobs enqueued before it.
+
+The analyzer's captured byte and filesystem identity is part of the durable
+fingerprint and is checked immediately before and after each stage; a
+replacement or in-place mutation fails the job before it can publish raw output
+or graph evidence.
 
 ```sh
 PYTHONPATH=src python3 -m notewitness analysis-job /path/to/private/project
@@ -226,12 +232,15 @@ Automatic GUI processing stays disabled unless `--runtime-config` names an
 absolute, owner-private JSON file (mode `0600`) that explicitly approves every
 executable path, checkpoint or model path, license, and analysis stage. Start
 from [`docs/workbench-runtime.example.json`](workbench-runtime.example.json).
+
 The browser API never accepts executable, model, score, or arbitrary filesystem
 paths. The server captures tool identity at startup; executables, PATH-selected
 FFmpeg, and the Whisper checkpoint are identity-checked around execution, and
 every local adapter still enforces network denial and bounded execution. A
 config may contain either engine or both; the interface reports the missing
-capability instead of pretending it is ready. Whisper locates FFmpeg by command
+capability instead of pretending it is ready.
+
+Whisper locates FFmpeg by command
 name, so the resolved approved FFmpeg executable must have the exact basename
 `ffmpeg`; this prevents an unapproved sibling from being selected through
 `PATH`.
