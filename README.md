@@ -20,8 +20,7 @@ source span it came from. For how it works inside, start with
 on documenting evidence from recorded music lessons and artistic research, where machine
 output stays a hypothesis until a person accepts it. It is no longer maintained and is
 provided "as is". Review and test it before reuse, and keep original recordings separately.
-Responsibility for adapting it lies with you. See the
-[known limitations](ALPHA_KNOWN_ISSUES.md).
+Responsibility for adapting it lies with you.
 
 **Disclaimer.** Machine hypotheses require human review and are not forensic
 proof, verified accounts of events or validated assessments of teaching. You
