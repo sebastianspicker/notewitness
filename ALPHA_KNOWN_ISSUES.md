@@ -1,5 +1,7 @@
 # NoteWitness alpha: known issues
 
+> Written for alpha testers before the repository was archived. The limitations below still apply; no fixes will follow.
+
 Thank you for testing NoteWitness. This alpha is meant for macOS with Python 3.11
 or newer. This page lists what does not work yet, how to work around it, and
 what to include when you report a problem.

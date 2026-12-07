@@ -1,5 +1,7 @@
 # Contributing to NoteWitness
 
+> **This repository is archived.** It no longer accepts issues, pull requests or security reports, and no fixes will be released. You are welcome to fork it; see [ARCHIVE.md](ARCHIVE.md).
+
 Thanks for helping. NoteWitness is a local-first, privacy-preserving tool, so
 contributions need to be narrow, evidence-backed, and careful with other
 people's data.

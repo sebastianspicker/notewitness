@@ -3,6 +3,10 @@
 This file records user-visible changes. The project uses semantic versioning with Python prerelease
 identifiers.
 
+## 2026-12-07
+
+- Archived. The repository is no longer maintained; see ARCHIVE.md.
+
 ## [Unreleased]
 
 - Honor human review decisions everywhere: `review-accept` refuses a

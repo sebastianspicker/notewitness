@@ -3,6 +3,8 @@
 [![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
 
+> **Archived research project.** This repository is no longer maintained and is provided "as is", without warranty or support. It was part of a research project on documenting evidence from recorded music lessons and artistic research, where machine output stays a hypothesis until a person accepts it. **Alternatives:** [Sonic Visualiser](https://www.sonicvisualiser.org/), [ELAN](https://archive.mpi.nl/tla/elan), [Dezrann](https://www.dezrann.net/). See [Alternatives](#alternatives).
+
 NoteWitness is a local-first evidence workbench for recorded music teaching and
 artistic research. Recorded media, machine hypotheses, human review decisions,
 and exports stay separate records, so every conclusion remains traceable to the
@@ -14,13 +16,12 @@ source span it came from. For how it works inside, start with
 <details>
 <summary>Status and limitations</summary>
 
-NoteWitness is independent research software for keeping recorded music
-lessons, machine hypotheses and human review decisions traceable to their
-sources. Developed independently alongside my main professional work. This
-unreleased alpha is a work in progress and a starting point for adaptation;
-formats, command-line interfaces and workbench routes may change. Read the
-[known issues](ALPHA_KNOWN_ISSUES.md) and keep original recordings
-separately.
+**Project status: archived research project.** NoteWitness was part of a research project
+on documenting evidence from recorded music lessons and artistic research, where machine
+output stays a hypothesis until a person accepts it. It is no longer maintained and is
+provided "as is". Review and test it before reuse, and keep original recordings separately.
+Responsibility for adapting it lies with you. See the
+[known limitations](ALPHA_KNOWN_ISSUES.md).
 
 **Disclaimer.** Machine hypotheses require human review and are not forensic
 proof, verified accounts of events or validated assessments of teaching. You
@@ -270,6 +271,16 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution requirements and
 [docs/RELEASING.md](docs/RELEASING.md) for the release procedure. Report
 security issues through a private channel as described in
 [SECURITY.md](SECURITY.md).
+
+## Alternatives
+
+These projects are maintained and cover similar annotation and evidence work.
+
+| Project | What it is | Type | Link |
+| --- | --- | --- | --- |
+| Sonic Visualiser | Audio viewer and annotation tool | open source | <https://www.sonicvisualiser.org/> |
+| ELAN | Multimedia annotation tool (MPI) | open source | <https://archive.mpi.nl/tla/elan> |
+| Dezrann | Web platform for annotating scores, audio and video | open source | <https://www.dezrann.net/> |
 
 ## License
 

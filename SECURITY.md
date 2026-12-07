@@ -1,5 +1,7 @@
 # Security policy
 
+> **This repository is archived.** It no longer accepts issues, pull requests or security reports, and no fixes will be released. You are welcome to fork it; see [ARCHIVE.md](ARCHIVE.md).
+
 ## Supported versions
 
 No NoteWitness version has been published. The current alpha branch is not a
