@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager, suppress
 from dataclasses import asdict
 import json
+import os
+from pathlib import Path
+import signal
+import sqlite3
 import sys
+import threading
 
 from notewitness import __version__
 from notewitness.analysis.local_tools.contracts import LocalToolError
@@ -67,18 +73,22 @@ def build_parser() -> argparse.ArgumentParser:
     validate_parser = subparsers.add_parser(
         "validate", help="validate an evidence-graph project"
     )
-    validate_parser.add_argument("project")
+    validate_parser.add_argument(
+        "project", help="project directory or its project.json"
+    )
 
     inspect_parser = subparsers.add_parser(
         "inspect", help="show non-sensitive project counts"
     )
-    inspect_parser.add_argument("project")
+    inspect_parser.add_argument(
+        "project", help="project directory or its project.json"
+    )
 
     notes_parser = subparsers.add_parser(
         "lesson-notes",
         help="create a private local lesson-notes artifact from validated evidence",
     )
-    notes_parser.add_argument("project")
+    notes_parser.add_argument("project", help="project directory or its project.json")
     notes_parser.add_argument(
         "--output",
         required=True,
@@ -90,7 +100,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     doctor_parser = subparsers.add_parser(
-        "doctor", help="check whether a production profile is actually ready"
+        "doctor",
+        help="list what this package contains for a profile (does not check installed tools)",
+        description=(
+            "A fixed list of what this package contains for a profile. "
+            "Use runtime-doctor to probe the installed tools."
+        ),
     )
     doctor_parser.add_argument(
         "--profile", choices=tuple(PROFILES), default="tonic-local"
@@ -179,7 +194,9 @@ def build_parser() -> argparse.ArgumentParser:
         "preview-relations",
         help="preview the minimized relation-suggestion projection locally",
     )
-    preview_parser.add_argument("project")
+    preview_parser.add_argument(
+        "project", help="project directory or its project.json"
+    )
     preview_parser.add_argument(
         "--event", action="append", required=True, dest="event_ids"
     )
@@ -193,7 +210,9 @@ def build_parser() -> argparse.ArgumentParser:
         "suggest-relations",
         help="send selected, rights-authorized event text to OpenAI",
     )
-    suggest_parser.add_argument("project")
+    suggest_parser.add_argument(
+        "project", help="project directory or its project.json"
+    )
     suggest_parser.add_argument(
         "--event", action="append", required=True, dest="event_ids"
     )
@@ -208,8 +227,55 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
-    args = parser.parse_args(argv)
-    return _dispatch_command(args, parser)
+    try:
+        with _stop_signals_as_interrupt():
+            args = parser.parse_args(argv)
+            status = _dispatch_command(args, parser)
+            # A closed pipe has to show up here, not at interpreter shutdown.
+            sys.stdout.flush()
+            return status
+    except BrokenPipeError:
+        _discard_stdout()
+        return 1
+    except (OSError, sqlite3.Error) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        print("stopped", file=sys.stderr)
+        return 130
+
+
+@contextmanager
+def _stop_signals_as_interrupt() -> Iterator[None]:
+    """Let SIGTERM and SIGHUP run the same cleanup as Ctrl+C."""
+
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def interrupt(_signum: int, _frame: object) -> None:
+        raise KeyboardInterrupt
+
+    previous = {}
+    try:
+        for number in (signal.SIGTERM, signal.SIGHUP):
+            # An ignored signal stays ignored, so nohup keeps working.
+            if signal.getsignal(number) is not signal.SIG_IGN:
+                previous[number] = signal.signal(number, interrupt)
+        yield
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, signal.SIG_DFL if handler is None else handler)
+
+
+def _discard_stdout() -> None:
+    # Without this, the flush at shutdown reports the closed pipe again.
+    with suppress(OSError, ValueError):
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        finally:
+            os.close(devnull)
 
 
 def _dispatch_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
@@ -380,8 +446,9 @@ def _handle_init(args: argparse.Namespace) -> int:
 
 
 def _load_valid_graph(project: str) -> EvidenceGraph | None:
+    path = Path(project)
     try:
-        graph = load_evidence_graph(project)
+        graph = load_evidence_graph(path / "project.json" if path.is_dir() else path)
         graph.require_valid()
     except EvidenceGraphError as exc:
         for issue in exc.issues:

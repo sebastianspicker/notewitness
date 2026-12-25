@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 import errno
 import hashlib
@@ -30,10 +30,21 @@ from .jobs import WorkbenchProcessingError
 
 
 MAX_RUNTIME_CONFIG_BYTES = 64 * 1024
+# How the example files mark a value that the owner has to fill in.
+_PLACEHOLDER = "REPLACE-WITH-"
+# Hashing asks for a cancellation once per this many 1 MiB chunks.
+_CANCELLATION_CHUNKS = 64
 
 
 class WorkbenchRuntimeConfigurationError(WorkbenchProcessingError):
     """An owner-supplied runtime configuration is unsafe or incomplete."""
+
+    # The configuration is read once, so the same run would fail the same way.
+    retryable = False
+
+
+class WorkbenchRunCancelled(WorkbenchProcessingError):
+    """The durable GUI job requested cancellation of a local stage."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,13 +78,16 @@ class AnalysisProfile:
     detect_overlap: bool
     score: LocalAnalysisSource | None
     score_license: str | None
+    ffmpeg: LocalTool | None = None
 
     @property
     def stages(self) -> tuple[AnalysisStage, ...]:
         return tuple(provider.stage for provider in self.providers)
 
 
-def stable_file_identity(path: Path) -> tuple[str, int]:
+def stable_file_identity(
+    path: Path, cancellation_requested: Callable[[], bool] | None = None
+) -> tuple[str, int]:
     """Return a stable checksum for one owner-approved regular artifact."""
 
     flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
@@ -88,8 +102,16 @@ def stable_file_identity(path: Path) -> tuple[str, int]:
         if not stat.S_ISREG(before.st_mode) or before.st_size <= 0:
             raise WorkbenchRuntimeConfigurationError("configured_artifact_not_regular")
         digest = hashlib.sha256()
+        chunks = 0
         while chunk := os.read(descriptor, 1024 * 1024):
             digest.update(chunk)
+            chunks += 1
+            if (
+                cancellation_requested is not None
+                and chunks % _CANCELLATION_CHUNKS == 0
+                and cancellation_requested()
+            ):
+                raise WorkbenchRunCancelled("local_processing_cancelled")
         after = os.fstat(descriptor)
     finally:
         os.close(descriptor)
@@ -144,12 +166,18 @@ def analysis_profile(payload: Mapping[str, Any]) -> AnalysisProfile:
         "detect_overlap",
         "diarization_mode",
         "exact_speaker_count",
+        "ffmpeg_path",
         "score_id",
         "score_license",
         "score_path",
     }
     exact_keys(payload, allowed, required)
     ffprobe = discover_local_tool("ffprobe", _path(payload, "ffprobe_path"))
+    ffmpeg = None
+    if payload.get("ffmpeg_path") is not None:
+        ffmpeg = discover_local_tool("ffmpeg", _path(payload, "ffmpeg_path"))
+        if ffmpeg.executable.name != "ffmpeg":
+            raise WorkbenchRuntimeConfigurationError("analysis_ffmpeg_name_invalid")
     raw_providers = payload.get("providers")
     if (
         not isinstance(raw_providers, list)
@@ -179,6 +207,7 @@ def analysis_profile(payload: Mapping[str, Any]) -> AnalysisProfile:
         detect_overlap,
         score,
         score_license,
+        ffmpeg,
     )
 
 
@@ -302,7 +331,8 @@ def _provider_parameters(value: object) -> Mapping[str, object]:
                     or "media" in key.casefold()
                 ):
                     raise WorkbenchRuntimeConfigurationError(
-                        "analysis_provider_parameters_invalid"
+                        f"analysis_provider_parameters_invalid: {str(key)[:80]!r} (names must "
+                        "not contain 'path' or 'media')"
                     )
                 result[key] = validate(child, depth + 1)
             return result
@@ -420,8 +450,18 @@ def exact_keys(
     allowed: set[str],
     required: set[str],
 ) -> None:
-    if set(payload) - allowed or required - set(payload):
-        raise WorkbenchRuntimeConfigurationError("runtime_config_keys_invalid")
+    problems = [
+        f"{label} {', '.join(sorted(keys))[:200]}"
+        for label, keys in (
+            ("unknown:", set(payload) - allowed),
+            ("missing:", required - set(payload)),
+        )
+        if keys
+    ]
+    if problems:
+        raise WorkbenchRuntimeConfigurationError(
+            f"runtime_config_keys_invalid: {'; '.join(problems)}"
+        )
 
 
 def require_object(value: object, label: str) -> Mapping[str, Any]:
@@ -432,13 +472,21 @@ def require_object(value: object, label: str) -> Mapping[str, Any]:
     return value
 
 
+def _require_filled_in(key: str, value: str) -> None:
+    if _PLACEHOLDER in value:
+        raise WorkbenchRuntimeConfigurationError(f"runtime_config_placeholder_left: {key}")
+
+
 def _path(payload: Mapping[str, Any], key: str) -> Path:
     value = payload.get(key)
     if not isinstance(value, str) or not value or "\x00" in value:
-        raise WorkbenchRuntimeConfigurationError("runtime_config_path_invalid")
+        raise WorkbenchRuntimeConfigurationError(f"runtime_config_path_invalid: {key}")
+    _require_filled_in(key, value)
     path = Path(value)
     if not path.is_absolute():
-        raise WorkbenchRuntimeConfigurationError("runtime_config_path_must_be_absolute")
+        raise WorkbenchRuntimeConfigurationError(
+            f"runtime_config_path_must_be_absolute: {key}"
+        )
     return path
 
 
@@ -449,7 +497,8 @@ def _bounded_text(
 ) -> str:
     value = payload.get(key, default)
     if not isinstance(value, str) or not value.strip() or len(value) > 4096:
-        raise WorkbenchRuntimeConfigurationError("runtime_config_text_invalid")
+        raise WorkbenchRuntimeConfigurationError(f"runtime_config_text_invalid: {key}")
+    _require_filled_in(key, value)
     return value.strip()
 
 
@@ -461,5 +510,5 @@ def _optional_text(payload: Mapping[str, Any], key: str) -> str | None:
 def _integer(payload: Mapping[str, Any], key: str, default: int) -> int:
     value = payload.get(key, default)
     if not isinstance(value, int) or isinstance(value, bool):
-        raise WorkbenchRuntimeConfigurationError("runtime_config_integer_invalid")
+        raise WorkbenchRuntimeConfigurationError(f"runtime_config_integer_invalid: {key}")
     return value

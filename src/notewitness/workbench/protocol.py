@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from http import HTTPStatus
 import json
+import math
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -36,6 +37,8 @@ ASSETS = {
     "/assets/ui/context.mjs": ("ui/context.mjs", _JS_TYPE),
     "/assets/ui/transport.mjs": ("ui/transport.mjs", _JS_TYPE),
     "/assets/js/api.mjs": ("js/api.mjs", _JS_TYPE),
+    "/assets/js/timeline_view.mjs": ("js/timeline_view.mjs", _JS_TYPE),
+    "/assets/js/waveform.mjs": ("js/waveform.mjs", _JS_TYPE),
     "/assets/js/playback.mjs": ("js/playback.mjs", _JS_TYPE),
     "/assets/js/processing.mjs": ("js/processing.mjs", _JS_TYPE),
     "/assets/js/actions.mjs": ("js/actions.mjs", _JS_TYPE),
@@ -53,8 +56,6 @@ ASSETS = {
     "/assets/styles/timeline.css": ("styles/timeline.css", _CSS_TYPE),
     "/assets/styles/panels.css": ("styles/panels.css", _CSS_TYPE),
     "/assets/styles/forms.css": ("styles/forms.css", _CSS_TYPE),
-    "/assets/fonts/newsreader-roman.woff2": ("fonts/newsreader-roman.woff2", _FONT_TYPE),
-    "/assets/fonts/newsreader-italic.woff2": ("fonts/newsreader-italic.woff2", _FONT_TYPE),
     "/assets/fonts/atkinson-hyperlegible-next.woff2": (
         "fonts/atkinson-hyperlegible-next.woff2",
         _FONT_TYPE,
@@ -77,7 +78,11 @@ class WorkbenchProtocolMixin:
         if len(self.path) > MAX_REQUEST_PATH_CHARS:
             self._json_error(HTTPStatus.REQUEST_URI_TOO_LONG, "request_uri_too_long")
             return None
-        parsed = urlsplit(self.path)
+        try:
+            parsed = urlsplit(self.path)
+        except ValueError:
+            self._json_error(HTTPStatus.BAD_REQUEST, "invalid_request_target")
+            return None
         if parsed.scheme or parsed.netloc or parsed.query or parsed.fragment:
             self._json_error(HTTPStatus.BAD_REQUEST, "invalid_request_target")
             return None
@@ -93,7 +98,7 @@ class WorkbenchProtocolMixin:
             raise RequestError("Request body ended before Content-Length.")
         try:
             payload = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object)
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
             raise RequestError("Request body is not valid JSON.") from exc
         if not isinstance(payload, dict):
             raise RequestError("Request JSON must be an object.")
@@ -167,6 +172,7 @@ def coarse_log_route(path: str) -> str:
         "/api/exports/transcript", "/api/imports", "/api/jobs", "/api/metronome",
         "/api/practice", "/api/review/accept", "/api/review/relations/accept",
         "/api/review/reject", "/api/review/relations/reject", "/api/review/revise",
+        "/api/review/withdraw",
         "/api/tuner", "/api/workbench",
     }:
         return path
@@ -203,14 +209,24 @@ def required_number(payload: Mapping[str, Any], name: str) -> float:
     value = payload.get(name)
     if not isinstance(value, (int, float)) or isinstance(value, bool):
         raise RequestError(f"{name} must be a number.")
-    return float(value)
+    return _finite(value, name)
 
 
 def optional_number(payload: Mapping[str, Any], name: str, *, default: float) -> float:
     value = payload.get(name, default)
     if not isinstance(value, (int, float)) or isinstance(value, bool):
         raise RequestError(f"{name} must be a number.")
-    return float(value)
+    return _finite(value, name)
+
+
+def _finite(value: float, name: str) -> float:
+    try:
+        number = float(value)
+    except OverflowError:
+        number = math.inf
+    if not math.isfinite(number):
+        raise RequestError(f"{name} is out of range.")
+    return number
 
 
 def required_header(headers: Mapping[str, str], name: str, maximum: int) -> str:

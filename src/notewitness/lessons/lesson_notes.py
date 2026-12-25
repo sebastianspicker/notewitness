@@ -9,6 +9,7 @@ import json
 from typing import Any
 
 from notewitness.analysis.speaker_alignment import diarization_run_id
+from notewitness.core.evidence.decisions import ReviewDecisions
 from notewitness.core.evidence.graph import EvidenceGraph
 from notewitness.core.lesson.model import (
     LessonNotes,
@@ -23,7 +24,7 @@ from notewitness.core.lesson.model import (
 )
 from notewitness.lessons.lesson_projection_events import project_events
 from notewitness.lessons.lesson_projection_relations import project_relations
-from notewitness.lessons.review_rules import reviewed_record_ids
+from notewitness.lessons.review_rules import review_decisions, reviewed_record_ids
 
 
 class LessonNotesProjector:
@@ -37,19 +38,20 @@ class LessonNotesProjector:
         targets = graph.index("targets")
         events = graph.index("events")
         relations = graph.records("relations")
+        decisions = review_decisions(graph.payload)
+        speaker_roles = _speaker_roles_by_event(
+            events,
+            relations,
+            reviewed_record_ids(graph.records("revisions"), "supersede", "reject"),
+            decisions,
+        )
 
         event_projection = project_events(
             events,
             targets,
             actors,
-            revisions=graph.records("revisions"),
-            speaker_roles_by_event=_speaker_roles_by_event(
-                events,
-                relations,
-                reviewed_record_ids(
-                    graph.records("revisions"), "supersede", "reject"
-                ),
-            ),
+            decisions=decisions,
+            speaker_roles_by_event=speaker_roles,
         )
         relation_projection = project_relations(
             relations,
@@ -58,13 +60,17 @@ class LessonNotesProjector:
             actors,
             event_projection.anchors_by_event,
             graph.records("revisions"),
+            decisions,
+            speaker_roles,
         )
-        relation_counts = Counter(str(relation["type"]) for relation in relations)
+        relation_counts = Counter(
+            moment.relation_type for moment in relation_projection.moments
+        )
         practice_tasks = relation_projection.practice_tasks
         overview = (
-            f"{len(event_projection.activity)} timed evidence events, "
-            f"{len(relation_projection.moments)} pedagogical relations, and "
-            f"{len(practice_tasks)} evidence-backed practice tasks."
+            f"{_counted(len(event_projection.full_transcript), 'accepted entry', 'accepted entries')}, "
+            f"{_counted(len(relation_projection.moments), 'link', 'links')} between them and "
+            f"{_counted(len(practice_tasks), 'practice task', 'practice tasks')}."
         )
         canonical_payload = json.dumps(
             graph.payload,
@@ -201,12 +207,19 @@ class LessonNotesProjector:
         return None
 
 
+def _counted(count: int, singular: str, plural: str) -> str:
+    return f"{count} {singular if count == 1 else plural}"
+
+
 def _speaker_roles_by_event(
     events: Mapping[str, Mapping[str, Any]],
     relations: Iterable[Mapping[str, Any]],
     reviewed_relation_ids: set[str],
+    decisions: ReviewDecisions,
 ) -> dict[str, str]:
-    candidates = _speaker_role_candidates(events, relations, reviewed_relation_ids)
+    candidates = _speaker_role_candidates(
+        events, relations, reviewed_relation_ids, decisions
+    )
     clusters = _selected_speaker_clusters(candidates)
     _inherit_speaker_clusters(events, clusters)
     return _formatted_speaker_roles(clusters)
@@ -216,13 +229,16 @@ def _speaker_role_candidates(
     events: Mapping[str, Mapping[str, Any]],
     relations: Iterable[Mapping[str, Any]],
     reviewed_relation_ids: set[str],
-) -> dict[str, list[tuple[str, str, int, str]]]:
+    decisions: ReviewDecisions,
+) -> dict[str, list[tuple[str, str, int, str, float]]]:
     event_positions = {event_id: index for index, event_id in enumerate(events)}
-    candidates: dict[str, list[tuple[str, str, int, str]]] = {}
+    candidates: dict[str, list[tuple[str, str, int, str, float]]] = {}
     for relation in relations:
         if relation.get("id") in reviewed_relation_ids:
             continue
-        candidate = _speaker_role_candidate(events, event_positions, relation)
+        candidate = _speaker_role_candidate(
+            events, event_positions, relation, decisions
+        )
         if candidate is None:
             continue
         speech_id, value = candidate
@@ -234,11 +250,21 @@ def _speaker_role_candidate(
     events: Mapping[str, Mapping[str, Any]],
     event_positions: Mapping[str, int],
     relation: Mapping[str, Any],
-) -> tuple[str, tuple[str, str, int, str]] | None:
+    decisions: ReviewDecisions,
+) -> tuple[str, tuple[str, str, int, str, float]] | None:
     if not _is_usable_speaker_alignment(relation):
         return None
     speech_id, speaker_id = _speaker_alignment_event_ids(relation.get("arguments"))
-    speaker = events.get(speaker_id or "")
+    if (
+        speech_id is None
+        or speaker_id is None
+        or decisions.current(speech_id) is None
+        or decisions.current(speaker_id) is None
+    ):
+        return None  # A person rejected or withdrew one of the two.
+    if relation.get("review_status") != "machine_suggested":
+        speech_id = decisions.current(speech_id) or speech_id
+    speaker = events.get(speaker_id)
     if not isinstance(speaker, Mapping):
         return None
     cluster = _anonymous_speaker_cluster(speaker)
@@ -249,10 +275,17 @@ def _speaker_role_candidate(
         (
             str(relation["review_status"]),
             diarization_run_id(speaker),
-            event_positions.get(speaker_id or "", -1),
+            event_positions.get(speaker_id, -1),
             cluster,
+            _overlap_ratio(relation),
         ),
     )
+
+
+def _overlap_ratio(relation: Mapping[str, Any]) -> float:
+    confidence = relation.get("confidence")
+    value = confidence.get("value") if isinstance(confidence, Mapping) else None
+    return float(value) if isinstance(value, (int, float)) else 0.0
 
 
 def _is_usable_speaker_alignment(relation: Mapping[str, Any]) -> bool:
@@ -296,7 +329,7 @@ def _anonymous_speaker_cluster(event: Mapping[str, Any]) -> str | None:
 
 
 def _selected_speaker_clusters(
-    candidates: Mapping[str, list[tuple[str, str, int, str]]],
+    candidates: Mapping[str, list[tuple[str, str, int, str, float]]],
 ) -> dict[str, set[str]]:
     clusters: dict[str, set[str]] = {}
     for speech_id, values in candidates.items():
@@ -309,10 +342,14 @@ def _selected_speaker_clusters(
 
 
 def _latest_speaker_run(
-    values: list[tuple[str, str, int, str]],
-) -> tuple[tuple[str, str, int, str], ...]:
+    values: list[tuple[str, str, int, str, float]],
+) -> tuple[tuple[str, str, int, str, float], ...]:
     latest_run = max(values, key=lambda item: item[2])[1]
-    return tuple(item for item in values if item[1] == latest_run)
+    latest = tuple(item for item in values if item[1] == latest_run)
+    # Links added after a rejected turn stay when the rejection is taken back.
+    # Only an equal overlap is a tie.
+    best = max(item[4] for item in latest)
+    return tuple(item for item in latest if item[4] == best)
 
 
 def _inherit_speaker_clusters(
@@ -325,8 +362,9 @@ def _inherit_speaker_clusters(
             if isinstance(body, Mapping)
             else None
         )
+        # A label a person confirmed on the event itself is not mixed with later runs.
         if isinstance(source_id, str) and source_id in clusters:
-            clusters.setdefault(event_id, set()).update(clusters[source_id])
+            clusters.setdefault(event_id, set(clusters[source_id]))
 
 
 def _formatted_speaker_roles(clusters: Mapping[str, set[str]]) -> dict[str, str]:

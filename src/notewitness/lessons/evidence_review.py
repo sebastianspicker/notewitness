@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any
 from uuid import uuid4
 
+from notewitness.core.evidence.decisions import ReviewDecisions, is_accepted_annotation
 from notewitness.core.evidence.graph import ACCESS_RANK, EvidenceGraph
 from notewitness.lessons.lesson_notes import LessonNotesProjector
 from notewitness.lessons.review_rules import (
@@ -20,10 +22,10 @@ from notewitness.lessons.review_rules import (
     index,
     is_normalized_machine_suggestion,
     now,
-    require_evidence_not_decided,
     require_human_author,
+    review_decisions,
 )
-from notewitness.projects.store import ProjectStore
+from notewitness.projects.store import ProjectConflictError, ProjectStore
 
 
 def accept_evidence_suggestion(
@@ -51,57 +53,175 @@ def accept_evidence_suggestion(
         if replacement_text is not None
         else None
     )
-    token = uuid4().hex
-    accepted_id = f"event:accepted-{token}"
-    revision_id = f"revision:adjudicate-{token}"
+    accepted: list[tuple[str, str]] = []
 
     def append(payload: dict[str, Any]) -> None:
-        actors = index(payload, "actors")
-        events = index(payload, "events")
-        generators = index(payload, "generators")
-        require_human_author(actors, author_id, "Review")
-        if actor_id not in actors:
-            raise ReviewError("Attributed actor must exist.")
-        source = events.get(event_id)
-        if source is None:
-            raise ReviewError("The selected evidence suggestion does not exist.")
-        if not is_normalized_machine_suggestion(source, generators):
-            raise ReviewError(
-                "Only normalized machine suggestions may be accepted."
+        accepted.extend(
+            append_acceptances(
+                payload,
+                (AcceptedSuggestion(event_id, actor_id, replacement),),
+                author_id=author_id,
+                reason=normalized_reason,
             )
-        require_evidence_not_decided(payload, event_id)
-        body = source.get("body")
-        if not isinstance(body, Mapping):
-            raise ReviewError("The selected suggestion body is malformed.")
-        accepted_body = dict(body)
-        accepted_body["source_suggestion_id"] = event_id
-        if replacement is not None:
-            if not isinstance(accepted_body.get("value"), str):
-                raise ReviewError(
-                    "Text replacement is only valid for textual evidence."
-                )
-            accepted_body["value"] = replacement
-        _append_accepted_event(
-            payload,
-            source,
-            accepted_body,
-            actor_id,
-            author_id,
-            accepted_id,
-        )
-        _append_adjudication_revision(
-            payload,
-            author_id,
-            revision_id,
-            normalized_reason,
-            accepted_id,
         )
 
     updated = ProjectStore(project_root).mutate(
         append,
         expected_sha256=expected_sha256,
     )
+    ((accepted_id, revision_id),) = accepted
     return ReviewMutation((accepted_id,), (revision_id,), updated.sha256)
+
+
+@dataclass(frozen=True, slots=True)
+class AcceptedSuggestion:
+    """One suggestion to accept; without an actor it keeps the suggested one."""
+
+    event_id: str
+    actor_id: str | None = None
+    replacement_text: str | None = None
+
+
+def append_acceptances(
+    payload: dict[str, Any],
+    suggestions: tuple[AcceptedSuggestion, ...],
+    *,
+    author_id: str,
+    reason: str,
+) -> list[tuple[str, str]]:
+    """Append accepted copies and return their event and revision IDs."""
+
+    actors = index(payload, "actors")
+    events = index(payload, "events")
+    generators = index(payload, "generators")
+    decisions = review_decisions(payload)
+    require_human_author(actors, author_id, "Review")
+    appended: list[tuple[str, str]] = []
+    for suggestion in suggestions:
+        source = events.get(suggestion.event_id)
+        if source is None:
+            raise ReviewError("The selected evidence suggestion does not exist.")
+        if not is_normalized_machine_suggestion(source, generators):
+            raise ReviewError("Only normalized machine suggestions may be accepted.")
+        if decisions.is_decided(suggestion.event_id):
+            raise ReviewError("The selected evidence suggestion was already reviewed.")
+        actor_id = suggestion.actor_id or str(source.get("actor_id"))
+        if actor_id not in actors:
+            raise ReviewError("Attributed actor must exist.")
+        token = uuid4().hex
+        accepted_id = f"event:accepted-{token}"
+        revision_id = f"revision:adjudicate-{token}"
+        payload["events"].append(
+            {
+                **source,
+                "actor_id": actor_id,
+                "body": _accepted_body(source, suggestion),
+                "confidence": {"kind": "human_review"},
+                "generator_id": ensure_human_generator(payload, author_id),
+                "id": accepted_id,
+                "layer": "accepted_annotation",
+                "review_status": "human_accepted",
+            }
+        )
+        _append_adjudication_revision(
+            payload, author_id, revision_id, reason, accepted_id
+        )
+        appended.append((accepted_id, revision_id))
+    return appended
+
+
+# Stays readable on the suggestion; a copy per decision would fill the project file.
+_SUGGESTION_ONLY_FIELDS = frozenset(
+    {
+        "normalized_artifact_sha256",
+        "raw_artifact_id",
+        "raw_artifact_sha256",
+        "raw_artifact_size_bytes",
+        "word_ids",
+    }
+)
+
+
+def _accepted_body(
+    source: Mapping[str, Any], suggestion: AcceptedSuggestion
+) -> dict[str, Any]:
+    body = source.get("body")
+    if not isinstance(body, Mapping):
+        raise ReviewError("The selected suggestion body is malformed.")
+    accepted = {
+        key: value for key, value in body.items() if key not in _SUGGESTION_ONLY_FIELDS
+    }
+    accepted["source_suggestion_id"] = suggestion.event_id
+    if suggestion.replacement_text is not None:
+        if not isinstance(accepted.get("value"), str):
+            raise ReviewError("Text replacement is only valid for textual evidence.")
+        accepted["value"] = suggestion.replacement_text
+    return accepted
+
+
+def withdraw_evidence_decision(
+    project_root: str,
+    *,
+    event_id: str,
+    author_id: str,
+    reason: str,
+    expected_sha256: str,
+) -> ReviewMutation:
+    """Make a decided suggestion undecided again without removing any record.
+
+    ``event_id`` names the suggestion or an accepted version of it. The result
+    names the suggestion.
+    """
+
+    identifier(event_id, "event_id")
+    identifier(author_id, "author_id")
+    normalized_reason = bounded_text(reason, "reason", MAX_REVIEW_REASON_CHARS)
+    revision_id = f"revision:withdraw-{uuid4().hex}"
+    reopened: list[str] = []
+
+    def append(payload: dict[str, Any]) -> None:
+        require_human_author(index(payload, "actors"), author_id, "Evidence review")
+        event = index(payload, "events").get(event_id)
+        if event is None:
+            raise ReviewError("The selected evidence does not exist.")
+        decisions = review_decisions(payload)
+        suggestion_id = event_id
+        if is_accepted_annotation(event):
+            body = event.get("body")
+            suggestion_id = (
+                body.get("source_suggestion_id") if isinstance(body, Mapping) else None
+            )
+            if not isinstance(suggestion_id, str):
+                raise ReviewError("Only decisions about suggestions can be withdrawn.")
+        if not decisions.is_decided(suggestion_id):
+            raise ReviewError("This suggestion has no decision to withdraw.")
+        record_id = decisions.current(suggestion_id) or suggestion_id
+        payload["revisions"].append(
+            {
+                "author_id": author_id,
+                "id": revision_id,
+                "operation": "supersede",
+                "parent_revision_ids": _revision_ids_of(payload, record_id),
+                "reason": normalized_reason,
+                "record_id": record_id,
+                "timestamp": now(),
+            }
+        )
+        reopened.append(suggestion_id)
+
+    updated = ProjectStore(project_root).mutate(
+        append,
+        expected_sha256=expected_sha256,
+    )
+    return ReviewMutation(tuple(reopened), (revision_id,), updated.sha256)
+
+
+def _revision_ids_of(payload: Mapping[str, Any], record_id: str) -> list[str]:
+    return [
+        str(item["id"])
+        for item in payload["revisions"]
+        if item.get("record_id") == record_id
+    ]
 
 
 def reject_evidence_suggestion(
@@ -131,7 +251,8 @@ def reject_evidence_suggestion(
             raise ReviewError(
                 "Only normalized machine evidence suggestions may be rejected."
             )
-        require_evidence_not_decided(payload, event_id)
+        if review_decisions(payload).is_decided(event_id):
+            raise ReviewError("The selected evidence suggestion was already reviewed.")
         payload["revisions"].append(
             {
                 "author_id": author_id,
@@ -172,6 +293,7 @@ def accept_relation_suggestion(
     def append(payload: dict[str, Any]) -> None:
         actors = index(payload, "actors")
         relations = index(payload, "relations")
+        decisions = review_decisions(payload)
         events = index(payload, "events")
         require_human_author(actors, author_id, "Relation review")
         source = relations.get(relation_id)
@@ -201,7 +323,9 @@ def accept_relation_suggestion(
                     raise ReviewError(
                         "The selected relation arguments are malformed."
                     )
-                accepted_argument["ref_id"] = _accepted_event_id(events, event_id)
+                accepted_argument["ref_id"] = _accepted_event_id(
+                    events, decisions, event_id
+                )
             accepted_arguments.append(accepted_argument)
         generator_id = ensure_human_generator(payload, author_id)
         payload["relations"].append(
@@ -298,19 +422,23 @@ def revise_evidence_annotation(
     author_id: str,
     actor_id: str,
     reason: str,
-    replacement_text: str,
     expected_sha256: str,
+    replacement_text: str | None = None,
 ) -> ReviewMutation:
-    """Append a textual revision and leave the earlier annotation auditable."""
+    """Append a new version with other text, another person, or both."""
 
     identifier(event_id, "event_id")
     identifier(author_id, "author_id")
     identifier(actor_id, "actor_id")
     normalized_reason = bounded_text(reason, "reason", MAX_REVIEW_REASON_CHARS)
-    replacement = bounded_text(
-        replacement_text,
-        "replacement_text",
-        MAX_REPLACEMENT_TEXT_CHARS,
+    replacement = (
+        bounded_text(
+            replacement_text,
+            "replacement_text",
+            MAX_REPLACEMENT_TEXT_CHARS,
+        )
+        if replacement_text is not None
+        else None
     )
     token = uuid4().hex
     revised_id = f"event:revised-{token}"
@@ -325,25 +453,21 @@ def revise_evidence_annotation(
         source = events.get(event_id)
         if source is None:
             raise ReviewError("The selected annotation does not exist.")
-        if (
-            source.get("layer") != "accepted_annotation"
-            or source.get("review_status")
-            not in {"human_created", "human_accepted"}
-        ):
+        if not is_accepted_annotation(source):
             raise ReviewError("Only accepted annotations may be revised.")
-        if any(
-            isinstance(item.get("body"), Mapping)
-            and item["body"].get("source_annotation_id") == event_id
-            and item.get("layer") == "accepted_annotation"
-            for item in payload["events"]
-        ):
+        if not review_decisions(payload).is_current(event_id):
             raise ReviewError("The selected annotation was already superseded.")
         body = source.get("body")
-        if not isinstance(body, Mapping) or not isinstance(body.get("value"), str):
-            raise ReviewError("Only textual accepted annotations may be revised.")
+        if not isinstance(body, Mapping):
+            raise ReviewError("The selected annotation body is malformed.")
         revised_body = dict(body)
         revised_body["source_annotation_id"] = event_id
-        revised_body["value"] = replacement
+        if replacement is not None:
+            if not isinstance(body.get("value"), str):
+                raise ReviewError("Text replacement is only valid for textual evidence.")
+            revised_body["value"] = replacement
+        if actor_id == source.get("actor_id") and revised_body.get("value") == body.get("value"):
+            raise ReviewError("Nothing was changed.")
         generator_id = ensure_human_generator(payload, author_id)
         payload["events"].append(
             {
@@ -357,11 +481,7 @@ def revise_evidence_annotation(
                 "review_status": "human_created",
             }
         )
-        parent_revisions = [
-            str(item["id"])
-            for item in payload["revisions"]
-            if item.get("record_id") == event_id
-        ]
+        parent_revisions = _revision_ids_of(payload, event_id)
         payload["revisions"].append(
             {
                 "author_id": author_id,
@@ -484,7 +604,7 @@ def set_practice_task_completed(
     store = ProjectStore(project_root)
     snapshot = store.load()
     if snapshot.sha256 != expected_sha256:
-        raise ReviewError("Project changed before practice update.")
+        raise ProjectConflictError("Project changed before practice update.")
     notes = LessonNotesProjector.project(EvidenceGraph(snapshot.payload))
     matches = [task for task in notes.practice_tasks if task.task_id == task_id]
     if len(matches) != 1:
@@ -549,29 +669,6 @@ def set_practice_task_completed(
     return ReviewMutation((event_id,), (revision_id,), updated.sha256)
 
 
-def _append_accepted_event(
-    payload: dict[str, Any],
-    source: Mapping[str, Any],
-    accepted_body: dict[str, Any],
-    actor_id: str,
-    author_id: str,
-    accepted_id: str,
-) -> None:
-    generator_id = ensure_human_generator(payload, author_id)
-    payload["events"].append(
-        {
-            **source,
-            "actor_id": actor_id,
-            "body": accepted_body,
-            "confidence": {"kind": "human_review"},
-            "generator_id": generator_id,
-            "id": accepted_id,
-            "layer": "accepted_annotation",
-            "review_status": "human_accepted",
-        }
-    )
-
-
 def _append_adjudication_revision(
     payload: dict[str, Any],
     author_id: str,
@@ -594,28 +691,16 @@ def _append_adjudication_revision(
 
 def _accepted_event_id(
     events: Mapping[str, Mapping[str, Any]],
-    source_event_id: str,
+    decisions: ReviewDecisions,
+    event_id: str,
 ) -> str:
-    source = events.get(source_event_id)
-    if source is not None and (
-        source.get("layer") == "accepted_annotation"
-        and source.get("review_status") in {"human_accepted", "human_created"}
-    ):
-        return source_event_id
-    matches = [
-        event_id
-        for event_id, event in events.items()
-        if event.get("layer") == "accepted_annotation"
-        and event.get("review_status") == "human_accepted"
-        and isinstance(event.get("body"), Mapping)
-        and event["body"].get("source_suggestion_id") == source_event_id
-    ]
-    if len(matches) != 1:
+    current = decisions.current(event_id)
+    if current is None or not is_accepted_annotation(events.get(current, {})):
         raise ReviewError(
             "Accept the transcript evidence for this relation before accepting "
             "the relation."
         )
-    return matches[0]
+    return current
 
 
 def _require_relation_not_decided(

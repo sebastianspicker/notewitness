@@ -15,11 +15,17 @@ export function formatTime(seconds, precision = true) {
     : `${prefix}:${String(wholeSeconds).padStart(2, "0")}`;
 }
 
-export function sourceDurationSeconds(state, sourceId = state.activeSourceId) {
+/** The length of the recording itself, or 0 while nobody knows it. */
+export function knownDurationSeconds(state, sourceId = state.activeSourceId) {
   const measured = Number(Object.entries(state.mediaDurations || {}).find(([id]) => id === sourceId)?.[1]);
   if (Number.isFinite(measured) && measured > 0) return measured;
   const projected = Number(list(state.data?.media).find((item) => item.source_id === sourceId)?.duration_us) / 1e6;
-  if (Number.isFinite(projected) && projected > 0) return projected;
+  return Number.isFinite(projected) && projected > 0 ? projected : 0;
+}
+
+export function sourceDurationSeconds(state, sourceId = state.activeSourceId) {
+  const known = knownDurationSeconds(state, sourceId);
+  if (known) return known;
   const extents = list(state.data?.lesson?.statistics?.timeline_extents).filter((extent) => extent.source_id === sourceId);
   const extentEnd = Math.max(0, ...extents.map((extent) => (
     Number(extent.start_us || 0) + Number(extent.duration_us || 0)
@@ -35,19 +41,21 @@ export function sourceDurationSeconds(state, sourceId = state.activeSourceId) {
   return aggregate > 0 ? aggregate : 1;
 }
 
-export function timelineTicks(durationSeconds, targetCount = 7) {
-  const duration = Number(durationSeconds);
-  if (!Number.isFinite(duration) || duration <= 0) return [0];
-  const rough = duration / Math.max(2, targetCount - 1);
-  const power = 10 ** Math.floor(Math.log10(Math.max(rough, 0.001)));
-  const normalized = rough / power;
-  const multiplier = normalized <= 1 ? 1 : normalized <= 2 ? 2 : normalized <= 5 ? 5 : 10;
-  const step = multiplier * power;
+const TICK_STEPS = [0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200];
+
+/** Round clock positions between two times: 5 s, 30 s, 5 min, never 16:40. */
+export function timelineTicks(from, to, targetCount = 8) {
+  const span = to - from;
+  if (!Number.isFinite(span) || span <= 0) return [0];
+  const step = TICK_STEPS.find((value) => span / value <= targetCount) || Math.ceil(span / targetCount / 3600) * 3600;
   const ticks = [];
-  for (let value = 0; value < duration; value += step) ticks.push(value);
-  if (!ticks.length || duration - ticks.at(-1) > step * 0.25) ticks.push(duration);
-  else ticks[ticks.length - 1] = duration;
-  return ticks.slice(0, 12);
+  for (let index = Math.ceil(from / step); index * step < to; index += 1) ticks.push(index * step);
+  return ticks;
+}
+
+export function formatTick(seconds, visibleSpan) {
+  const text = formatTime(seconds, visibleSpan < 4);
+  return visibleSpan < 4 ? text.slice(0, -2) : text;
 }
 
 export function formatMusicalSelector(selector) {

@@ -21,7 +21,7 @@ from notewitness.analysis.local_tools.runner import BoundedLocalToolRunner
 from notewitness.analysis.suite import identity as _identity
 from notewitness.analysis.suite import protocol as _protocol
 from notewitness.analysis.suite.protocol import (
-    MAX_JSON_BYTES,
+    MAX_RESPONSE_BYTES,
     MAX_STRING_CHARS,
     AnalysisCLIError,
 )
@@ -31,6 +31,7 @@ from notewitness.core.analysis.analysis import (
     AnalysisStage,
 )
 from notewitness.core.strict_json import is_sha256_hex
+from notewitness.projects.store import ProjectStore
 
 
 _SUPPORTED_STAGES = frozenset(
@@ -46,6 +47,23 @@ _SUPPORTED_STAGES = frozenset(
 )
 
 
+MAX_STDERR_TAIL_CHARS = 2_000
+MAX_FAILURE_REASON_CHARS = 1_000
+
+
+def failure_reason(exc: BaseException) -> str:
+    """Return a bounded, printable ``<ExceptionClass>: <message>`` for a failed run."""
+
+    text = "".join(
+        character if character.isprintable() else " "
+        for character in f"{type(exc).__name__}: {exc}"
+    )
+    if len(text) > MAX_FAILURE_REASON_CHARS:
+        # Keep the end too: the last lines of stderr usually name the cause.
+        text = f"{text[:200]} ... {text[-(MAX_FAILURE_REASON_CHARS - 205):]}"
+    return text
+
+
 class AnalysisCLIExecutionError(AnalysisCLIError):
     """A failed execution carrying bounded stdout for private recovery only."""
 
@@ -55,8 +73,10 @@ class AnalysisCLIExecutionError(AnalysisCLIError):
         *,
         request_sha256: str,
         raw_output: bytes,
+        stderr: str = "",
     ) -> None:
-        super().__init__(message)
+        tail = stderr[-MAX_STDERR_TAIL_CHARS:].strip()
+        super().__init__(f"{message} stderr: {tail}" if tail else message)
         self.request_sha256 = request_sha256
         self.raw_output = raw_output
         self.raw_output_sha256 = hashlib.sha256(raw_output).hexdigest()
@@ -99,6 +119,7 @@ class LocalAnalysisCLISettings:
     timeout_seconds: int = 3_600
     score: LocalAnalysisSource | None = None
     score_license: str | None = None
+    ffmpeg: LocalTool | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -130,6 +151,11 @@ class LocalAnalysisCLISettings:
                 or len(value) > MAX_STRING_CHARS
             ):
                 raise ValueError(f"{label} must be a bounded non-empty string.")
+        # The bridge finds ffmpeg by its command name, so the name has to match.
+        if self.ffmpeg is not None and (
+            not isinstance(self.ffmpeg, LocalTool) or self.ffmpeg.executable.name != "ffmpeg"
+        ):
+            raise ValueError("ffmpeg must be a LocalTool whose file is named 'ffmpeg'.")
         if self.score_license is not None and (
             not isinstance(self.score_license, str)
             or not self.score_license.strip()
@@ -189,10 +215,12 @@ class LocalAnalysisCLIAdapter:
         self._runner = BoundedLocalToolRunner(tool)
 
     def require_executable_identity(self) -> None:
-        """Require the exact executable approved when the adapter was built."""
+        """Require the exact executables approved when the adapter was built."""
 
         try:
             self.tool.require_unchanged()
+            if self.settings.ffmpeg is not None:
+                self.settings.ffmpeg.require_unchanged()
         except LocalToolError as exc:
             raise AnalysisCLIError(
                 "Analysis executable changed after adapter construction."
@@ -209,10 +237,9 @@ class LocalAnalysisCLIAdapter:
         _validate_request(request, self)
         request_bytes = _protocol.json_bytes(_request_payload(request, self), "request")
         request_sha256 = hashlib.sha256(request_bytes).hexdigest()
-        with TemporaryDirectory(
-            prefix="analysis-cli-",
-            dir=self.settings.working_directory,
-        ) as raw:
+        # Under runs/, so a killed process leaves nothing in the project root.
+        runs = ProjectStore(self.settings.working_directory).ensure_private_directory("runs")
+        with TemporaryDirectory(prefix="analysis-cli-", dir=runs) as raw:
             workdir = Path(raw)
             workdir.chmod(0o700)
             request_file = workdir / "request.json"
@@ -226,7 +253,13 @@ class LocalAnalysisCLIAdapter:
                     working_directory=workdir,
                     timeout_seconds=self.settings.timeout_seconds,
                     deny_network=True,
+                    executable_search_paths=(
+                        (self.settings.ffmpeg.executable.parent,)
+                        if self.settings.ffmpeg is not None
+                        else ()
+                    ),
                     cancellation_requested=cancellation_requested,
+                    max_stdout_bytes=MAX_RESPONSE_BYTES,
                 )
             except LocalToolCancelled as exc:
                 raise AnalysisCLICancelled(
@@ -238,9 +271,10 @@ class LocalAnalysisCLIAdapter:
                 self.require_executable_identity()
             if failure is not None:
                 raise AnalysisCLIExecutionError(
-                    "Analysis CLI process failed.",
+                    f"Analysis CLI process failed with exit status {failure.return_code}.",
                     request_sha256=request_sha256,
                     raw_output=failure.stdout_bytes,
+                    stderr=failure.stderr,
                 ) from failure
         _require_configured_source_identities(self)
         raw_output = result.stdout_bytes
@@ -248,9 +282,10 @@ class LocalAnalysisCLIAdapter:
             batch = _protocol.parse_batch(raw_output.decode("utf-8"), request, self)
         except (AnalysisCLIError, UnicodeDecodeError) as exc:
             raise AnalysisCLIExecutionError(
-                "Analysis CLI output could not be normalized.",
+                f"Analysis CLI output could not be normalized: {exc}",
                 request_sha256=request_sha256,
                 raw_output=raw_output,
+                stderr=result.stderr,
             ) from exc
         return LocalAnalysisCLIExecution(
             batch=batch,
@@ -274,7 +309,7 @@ class LocalAnalysisCLIAdapter:
         """
 
         _validate_request_identity(request, self)
-        if not isinstance(raw_output, bytes) or len(raw_output) > MAX_JSON_BYTES:
+        if not isinstance(raw_output, bytes) or len(raw_output) > MAX_RESPONSE_BYTES:
             raise AnalysisCLIError(
                 "Retained analysis output exceeds the bounded contract."
             )
@@ -306,6 +341,8 @@ def analysis_generator_parameters(
         "model_license": settings.model_license,
         "network_requirement": "none",
     }
+    if settings.ffmpeg is not None:
+        result["ffmpeg_sha256"] = settings.ffmpeg.identity.sha256
     if stage is AnalysisStage.SCORE_ALIGNMENT:
         result["score_license"] = settings.score_license
         # A user-chosen score_id is not tied to bytes; the digest is.

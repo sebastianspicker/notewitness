@@ -31,7 +31,7 @@ from notewitness.analysis.runs.publication import (
 )
 from notewitness.projects.artifacts import MAX_LOCAL_ARTIFACT_BYTES
 from notewitness.projects.private_fs import is_owner_private
-from notewitness.projects.store import ProjectStore
+from notewitness.projects.store import REVIEW_RESERVE_BYTES, ProjectStore
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,7 +86,7 @@ def _integrate_publication(store: ProjectStore, run_id: str) -> _IntegratedPubli
         nonlocal added_record_count
         added_record_count = _append_publication_records(payload, publication)
 
-    updated = store.mutate(append)
+    updated = store.mutate(append, reserve_bytes=REVIEW_RESERVE_BYTES)
     return _IntegratedPublication(publication, updated.sha256, added_record_count)
 
 

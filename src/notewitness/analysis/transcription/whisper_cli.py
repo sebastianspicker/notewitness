@@ -35,6 +35,8 @@ MAX_RAW_TRANSCRIPT_BYTES = 128 * 1024 * 1024
 MAX_MODEL_BYTES = 20 * 1024 * 1024 * 1024
 MAX_JSON_DEPTH = 64
 _LANGUAGE = re.compile(r"^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$")
+# The Whisper CLI knows its own language codes only, not regional tags.
+_REQUESTED_LANGUAGE = re.compile(r"[a-z]{2,3}")
 
 
 class WhisperCLIError(RuntimeError):
@@ -62,8 +64,8 @@ class WhisperCLISettings:
         object.__setattr__(self, "model_checkpoint", model)
         _required_license(self.model_license, "Whisper model checkpoint requires an explicit license.")
         _required_license(self.adapter_license, "Whisper executable requires an explicit license.")
-        if self.language is not None and not _LANGUAGE.fullmatch(self.language):
-            raise ValueError("Whisper language must be a normalized BCP-47 tag.")
+        if self.language is not None and not _REQUESTED_LANGUAGE.fullmatch(self.language):
+            raise ValueError("Whisper language must be a 2 or 3 letter code, for example de.")
         _integer_range(self.beam_size, 1, 100, "Whisper beam_size must be in [1, 100].")
         _integer_range(self.threads, 0, 256, "Whisper threads must be in [0, 256].")
         if self.device not in {"cpu", "cuda", "mps"}:
@@ -354,7 +356,11 @@ def _normalize_document(
         if normalized is None:
             continue
         segment, segment_words, word_index = normalized
-        if segment.start_us < 0 or segment.end_us <= segment.start_us or segment.end_us > duration_us:
+        if (
+            segment.start_us < 0
+            or segment.end_us <= segment.start_us
+            or (segment.end_us > duration_us and segment.start_us >= _latest_start(duration_us))
+        ):
             raise WhisperCLIError("Whisper segment timing is outside the source duration.")
         if previous_segment_start is not None and segment.start_us < previous_segment_start:
             raise WhisperCLIError("Whisper segments must use nondecreasing start times.")
@@ -404,7 +410,10 @@ def _normalize_segment(raw_segment: Any, index: int, context: _NormalizationCont
     words, word_index = _normalize_words(raw_segment.get("words", []), context, word_index, total_words)
     if words:
         start, end = min(start, words[0].start_us), max(end, words[-1].end_us)
-    end = _clamp_end(end, context.duration_us)
+    end = _clamp_end(start, end, context.duration_us)
+    if words:
+        # A word that starts after the duration keeps its time, so the segment does too.
+        end = max(end, words[-1].end_us)
     if start >= 0 and end == start:
         return None  # zero-length after rounding; inverted timings still fail validation
     segment = TranscriptSegment(
@@ -435,8 +444,16 @@ def _normalize_words(raw_words: Any, context: _NormalizationContext, word_index:
 _END_TOLERANCE_US = 100_000
 
 
-def _clamp_end(end_us: int, duration_us: int) -> int:
-    return duration_us if duration_us < end_us <= duration_us + _END_TOLERANCE_US else end_us
+def _clamp_end(start_us: int, end_us: int, duration_us: int) -> int:
+    if start_us <= duration_us < end_us <= duration_us + _END_TOLERANCE_US:
+        return duration_us
+    return end_us
+
+
+def _latest_start(duration_us: int) -> int:
+    """Where speech may still begin when the probed duration was only an estimate."""
+    # ffprobe estimates ADTS AAC and MP3 without a Xing header from the bit rate.
+    return duration_us + max(duration_us // 20, 10_000_000)
 
 
 def _normalize_word(raw_word: Any, context: _NormalizationContext, index: int, previous_start: int | None) -> tuple[TranscriptWord | None, int | None]:
@@ -448,7 +465,9 @@ def _normalize_word(raw_word: Any, context: _NormalizationContext, index: int, p
     start = _seconds_to_microseconds(raw_word.get("start"), "word start")
     if previous_start is not None and start < previous_start:
         raise WhisperCLIError("Whisper words must use nondecreasing start times.")
-    end = _clamp_end(_seconds_to_microseconds(raw_word.get("end"), "word end"), context.duration_us)
+    end = _clamp_end(
+        start, _seconds_to_microseconds(raw_word.get("end"), "word end"), context.duration_us
+    )
     if start >= 0 and end == start:
         return None, start
     return TranscriptWord(word_id=f"word:{context.run_token}:{index}", source_id=context.source_id, stream_id=context.stream_id, start_us=start, end_us=end, text=text, language=context.language, confidence=_probability(raw_word.get("probability"), "word probability")), start

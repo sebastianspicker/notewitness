@@ -22,6 +22,16 @@ export function humanActor(state) {
   return humanActors(state).find((actor) => actor.id === state.authorId) || null;
 }
 
+/** The person chosen for this suggestion, or before for the same anonymous speaker. */
+export function chosenActorId(state, item) {
+  return state.attribution?.get(item.event_id) || state.speakerAttribution?.get(speakerKey(item)) || "";
+}
+
+export function speakerKey(item) {
+  const role = String(item.actor_role || "");
+  return role.startsWith("anonymous speaker ") ? `${itemSource(item)}|${role}` : "";
+}
+
 export const anchor = (item) => list(item?.anchors)[0] || item?.anchor || {};
 export const playback = (item) => item?.playback || anchor(item).span || item || {};
 export const itemTime = (item) => Number(playback(item).start_us ?? 0) / 1e6;

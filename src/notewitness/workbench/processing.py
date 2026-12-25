@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+import contextlib
 import fcntl
 import os
 from pathlib import Path
+import re
+import sqlite3
 import stat
+import sys
 import threading
 from typing import ClassVar
 
@@ -26,6 +31,9 @@ from .jobs import (
 
 
 _FILE_MODE = 0o600
+# Exactly the names that uploads are staged under; see media.py.
+_STAGED_UPLOAD = re.compile(r"(?:capture|import)-[0-9a-f]{32}\.[a-z0-9]{2,4}", re.ASCII)
+_STORE_ERRORS = (WorkbenchProcessingError, sqlite3.Error, OSError)
 
 
 class _ProjectProcessingLock:
@@ -108,6 +116,7 @@ class WorkbenchProcessingService:
         self._service_lock = _ProjectProcessingLock(runs / "workbench-processing.lock")
         self._service_lock.acquire()
         try:
+            _remove_abandoned_uploads(runs)
             self.store = WorkbenchJobStore(runs / "workbench-jobs.sqlite")
             self.store.recover_interrupted()
         except BaseException:
@@ -162,11 +171,14 @@ class WorkbenchProcessingService:
         return job
 
     def close(self) -> None:
-        if self._active_job_id is not None:
-            self.store.request_cancellation(self._active_job_id)
         with self._condition:
             self._stopping = True
             self._condition.notify_all()
+        active_job_id = self._active_job_id
+        if active_job_id is not None:
+            # _stopping already cancels the run; this only records why it ended.
+            with contextlib.suppress(*_STORE_ERRORS):
+                self.store.request_cancellation(active_job_id)
         thread = self._thread
         if thread is not None:
             thread.join(timeout=WORKBENCH_SHUTDOWN_WAIT_SECONDS)
@@ -188,7 +200,7 @@ class WorkbenchProcessingService:
         while not self._stopping:
             try:
                 job = self.store.claim_next()
-            except WorkbenchProcessingError:
+            except _STORE_ERRORS:
                 job = None  # transient store error: retry after the idle wait
             if job is None:
                 with self._condition:
@@ -205,22 +217,58 @@ class WorkbenchProcessingService:
                 )
                 self.store.complete(job.job_id)
             except Exception as exc:
-                self._record_failure(job.job_id, safe_exception_code(exc))
+                self._record_failure(job.job_id, exc)
             finally:
                 self._active_job_id = None
 
-    def _record_failure(self, job_id: str, code: str) -> None:
+    def _record_failure(self, job_id: str, error: Exception) -> None:
+        code = safe_exception_code(error)
+        reason = self._without_private_paths(str(error))
+        if not self._stopping:
+            print(f"notewitness-workbench: {code}: {reason}", file=sys.stderr, flush=True)
         # A job left running blocks every later enqueue, so retry until stored.
         while True:
             try:
-                self.store.fail(job_id, code)
+                self.store.fail(
+                    job_id,
+                    code,
+                    reason=reason,
+                    retryable=getattr(error, "retryable", True) is not False,
+                )
                 return
-            except WorkbenchProcessingError:
+            except _STORE_ERRORS:
                 if self._stopping:
                     return  # recover_interrupted() marks it on the next start
                 with self._condition:
                     self._condition.wait(timeout=0.5)
 
+    def _without_private_paths(self, text: str) -> str:
+        text = text.replace(os.fspath(self.project_root), "the project")
+        return text.replace(os.fspath(Path.home()), "~")
+
     def _cancelled(self, job_id: str) -> bool:
+        if self._stopping:
+            return True
         job = self.store.get(job_id)
-        return self._stopping or job is None or job.cancel_requested
+        return job is None or job.cancel_requested
+
+
+def _remove_abandoned_uploads(
+    runs: Path, unlink: Callable[..., None] = os.unlink
+) -> None:
+    """Delete upload copies that a killed workbench left behind.
+
+    The caller holds the processing lock, so no other workbench can be writing
+    one. Only regular files of this user under the exact staging names go.
+    """
+    descriptor = os.open(runs, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for name in os.listdir(descriptor):
+            if _STAGED_UPLOAD.fullmatch(name) is None:
+                continue
+            with contextlib.suppress(OSError):
+                info = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+                if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid():
+                    unlink(name, dir_fd=descriptor)
+    finally:
+        os.close(descriptor)

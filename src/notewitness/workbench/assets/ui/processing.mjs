@@ -4,6 +4,7 @@ import {
   list,
   modalityLabel,
 } from "/assets/ui/value_utils.mjs";
+import { renderSigil } from "/assets/ui/render_utils.mjs";
 
 export function renderProcessing(state) {
   const runtime = state.processing?.runtime || {};
@@ -29,13 +30,12 @@ export function renderProcessing(state) {
         ["note_transcription", notesReady],
         ["instrument_diarization", instrumentSpeakersReady],
       ]).get(name));
-  const defaultKind = completeReady
-    ? "complete" : speechReady ? "transcription" : "analysis";
+  const kinds = [["complete", "Everything", completeReady], ["transcription", "Speech transcription", speechReady], ["analysis", "Analysis tools only", analysisReady]];
+  const usable = kinds.filter(([, , ready]) => ready).map(([kind]) => kind);
+  const chosen = usable.includes(state.runKind) ? state.runKind : usable[0];
   return `<section class="rail-section processing-section" id="processing-panel">
-    <p class="side-label">Local engines</p>
-    <div class="section-heading"><div><h2>Process recording</h2></div>
-      <span class="readiness ${available ? "ready" : ""}">${available ? "Ready" : "Setup needed"}</span></div>
-    <ul class="engine-status quiet-list" aria-label="Local engine readiness">
+    <h2 class="side-label">Process recording</h2>
+    <ul class="engine-status" aria-label="Local tools">
       ${renderEngineStatus("Speech transcription", speechReady)}
       ${renderEngineStatus("Speech/music activity", activityReady)}
       ${renderEngineStatus("Anonymous speaker diarization", speakerReady)}
@@ -43,29 +43,29 @@ export function renderProcessing(state) {
       ${renderEngineStatus("Instrument detection", instrumentsReady)}
       ${renderEngineStatus("Instrument diarization", instrumentSpeakersReady)}
     </ul>
-    <label class="field-label" for="run-kind">Run</label>
+    <label class="visually-hidden" for="run-kind">What to run</label>
     <select id="run-kind" class="full-select" data-run-kind ${activeJob ? "disabled" : ""}>
-      <option value="complete" ${completeReady ? "" : "disabled"} ${defaultKind === "complete" ? "selected" : ""}>Complete local pass</option>
-      <option value="transcription" ${speechReady ? "" : "disabled"} ${defaultKind === "transcription" ? "selected" : ""}>Speech transcription</option>
-      <option value="analysis" ${analysisReady ? "" : "disabled"} ${defaultKind === "analysis" ? "selected" : ""}>Configured analysis pass</option>
+      ${usable.length ? "" : '<option value="" selected disabled>Nothing set up yet</option>'}
+      ${kinds.map(([kind, label, ready]) => `<option value="${kind}" ${ready ? "" : "disabled"} ${kind === chosen ? "selected" : ""}>${label}</option>`).join("")}
     </select>
     <button class="primary-button full-button" data-action="enqueue-job"
-      ${available && state.activeSourceId && !activeJob ? "" : "disabled"}>Start local processing</button>
-    ${available ? (completeReady ? "" : `<p class="setup-copy">Full pass needs: ${missingComplete.map(modalityLabel).map(escapeHTML).join(", ")}.</p>`) : `<p class="setup-copy">Start the workbench with an owner-private runtime configuration to enable local models.</p>`}
+      ${available && state.activeSourceId && !activeJob ? "" : "disabled"}>Start processing</button>
+    ${available ? (completeReady ? "" : `<p class="setup-copy">To run everything, also set up: ${missingComplete.map(modalityLabel).map(escapeHTML).join(", ")}.</p>`) : `<p class="setup-copy">No local tools are set up. Start the workbench with <code>--runtime-config</code> to use them.</p>`}
+    ${state.processing?.error ? `<p class="processing-error" role="status">${escapeHTML(state.processing.error)}</p>` : ""}
     ${renderJobs(jobs)}
   </section>`;
 }
 
 function renderEngineStatus(label, ready) {
   return `<li class="engine-row">
-    <span class="state-mark ${ready ? "ready" : ""}" aria-hidden="true"></span>
+    ${renderSigil(ready ? "accepted" : "suggested")}
     <span class="engine-label">${escapeHTML(label)}</span>
-    <span class="engine-state ${ready ? "ready" : ""}">${ready ? "Ready" : "Off"}</span>
+    <span class="engine-state ${ready ? "ready" : ""}">${ready ? "Ready" : "Not set up"}</span>
   </li>`;
 }
 
 function renderJobs(jobs) {
-  if (!jobs.length) return '<p class="supporting jobs-empty">No processing runs yet.</p>';
+  if (!jobs.length) return '<p class="supporting jobs-empty">Nothing processed yet.</p>';
   return `<ol class="job-list">${jobs.slice(0, 5).map((job) => {
     const running = ACTIVE_JOB_STATES.includes(job.state);
     const resumable = Boolean(job.retryable)
@@ -83,6 +83,15 @@ function renderJobs(jobs) {
   }).join("")}</ol>`;
 }
 
+/** Progress of the current run, short enough for the Tools button. */
+export function jobIndicator(state) {
+  const job = list(state.processing?.jobs).find((item) => ACTIVE_JOB_STATES.includes(item.state));
+  if (!job) return "";
+  const percent = Number(job.progress_percent);
+  return Number.isFinite(percent) && percent > 0 ? `${Math.round(percent)}%` : "running";
+}
+
+/** What just ended: "completed", "partial" (some results are saved), "failed", or null. */
 export function processingTerminalTransition(previousJobs, nextJobs) {
   const previous = new Map(list(previousJobs).map((job) => [job.job_id, job.state]));
   const changed = list(nextJobs).filter((job) => {
@@ -91,5 +100,5 @@ export function processingTerminalTransition(previousJobs, nextJobs) {
   });
   if (changed.some((job) => job.state === "completed")) return "completed";
   if (changed.some((job) => list(job.completed_steps).length > 0)) return "partial";
-  return null;
+  return changed.some((job) => job.state === "failed") ? "failed" : null;
 }

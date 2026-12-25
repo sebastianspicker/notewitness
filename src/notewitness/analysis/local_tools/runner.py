@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 
 from notewitness.analysis.local_tools.contracts import (
+    MAX_TOOL_OUTPUT_BYTES,
     LocalToolCancelled,
     LocalToolResult,
 )
@@ -65,6 +66,7 @@ class BoundedLocalToolRunner:
         environment: Mapping[str, str] | None = None,
         executable_search_paths: Sequence[str | Path] = (),
         cancellation_requested: Callable[[], bool] | None = None,
+        max_stdout_bytes: int = MAX_TOOL_OUTPUT_BYTES,
     ) -> LocalToolResult:
         args = _validated_arguments(arguments)
         timeout = _validated_timeout(timeout_seconds)
@@ -100,4 +102,5 @@ class BoundedLocalToolRunner:
             network_isolated=network_isolated,
             cancellation_requested=cancellation_requested,
             popen_factory=self._popen_factory,
+            max_stdout_bytes=max_stdout_bytes,
         )

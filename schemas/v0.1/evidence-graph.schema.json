@@ -277,6 +277,14 @@
             "required": ["kind"]
           },
           "then": {
+            "properties": {
+              "model": {
+                "minLength": 1
+              },
+              "weight_hash_state": {
+                "minLength": 1
+              }
+            },
             "required": ["model", "weight_hash_state"]
           }
         }

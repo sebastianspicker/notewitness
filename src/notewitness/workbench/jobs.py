@@ -343,7 +343,14 @@ class WorkbenchJobStore:
             )
             return self._required(connection, job_id)
 
-    def fail(self, job_id: str, error_code_value: str) -> WorkbenchJob:
+    def fail(
+        self,
+        job_id: str,
+        error_code_value: str,
+        *,
+        reason: str | None = None,
+        retryable: bool = True,
+    ) -> WorkbenchJob:
         code = _error_code(error_code_value)
         with self._transaction() as connection:
             job = self._required(connection, job_id)
@@ -351,9 +358,11 @@ class WorkbenchJobStore:
             connection.execute(
                 "UPDATE workbench_jobs SET state = ?, status_message = ?, error_code = ?, "
                 "retryable = ?, updated_at = ? WHERE job_id = ?",
-                (state.value, _failure_message(job, state),
+                (state.value, _failure_message(job, state, reason, retryable=retryable),
                  None if job.cancel_requested else code,
-                 0 if state is WorkbenchJobState.COMPLETED else 1, _now(), job_id),
+                 1 if state is WorkbenchJobState.CANCELLED
+                 or (state is WorkbenchJobState.FAILED and retryable) else 0,
+                 _now(), job_id),
             )
             return self._required(connection, job_id)
 
@@ -452,12 +461,20 @@ def _failure_state(job: WorkbenchJob) -> WorkbenchJobState:
             else WorkbenchJobState.CANCELLED)
 
 
-def _failure_message(job: WorkbenchJob, state: WorkbenchJobState) -> str:
+def _failure_message(
+    job: WorkbenchJob, state: WorkbenchJobState, reason: str | None, *, retryable: bool
+) -> str:
     if state is WorkbenchJobState.COMPLETED:
         return "Completed before cancellation took effect; local evidence is ready for review"
     if state is WorkbenchJobState.CANCELLED:
         return _cancelled_message(job.completed_steps)
-    return "Local processing stopped; the run can be retried"
+    advice = "The run can be retried" if retryable else "Trying again will not help"
+    if reason is None or not (reason := " ".join(reason.split()).rstrip(".")):
+        return f"Local processing stopped. {advice}."
+    room = MAX_STATUS_MESSAGE_CHARS - len(advice) - 3
+    if len(reason) > room:
+        reason = reason[: room - 1].rstrip() + "…"
+    return f"{reason}. {advice}."
 
 
 def _job_store_error(failure: PrivateSQLiteFailure) -> WorkbenchProcessingError:

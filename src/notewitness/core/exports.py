@@ -10,16 +10,6 @@ class ExportFormat(StrEnum):
     TEXT = "text"
     HTML = "html"
     WEBVTT = "webvtt"
-    SRT = "srt"
-    EAF = "eaf"
-    QDPX = "qdpx"
-    JAMS = "jams"
-    MIDI = "midi"
-    MUSICXML = "musicxml"
-    MEI = "mei"
-    MATCH = "match"
-    JSON_LD = "json_ld"
-    RO_CRATE = "ro_crate"
 
 
 class LossSeverity(StrEnum):

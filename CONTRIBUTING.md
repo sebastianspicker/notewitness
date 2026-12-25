@@ -18,7 +18,7 @@ people's data.
 
 ## Development
 
-Python 3.11 or newer and Node.js are required for the documented local gate. The
+Python 3.11 or newer and Node.js 22.15 or newer are required for the documented local gate. The
 core runtime has no production dependencies.
 
 ```sh

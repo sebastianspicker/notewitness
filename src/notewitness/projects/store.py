@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
-import copy
 from dataclasses import dataclass
 import errno
 import fcntl
@@ -22,7 +21,10 @@ from notewitness.core.evidence.graph import (
     EvidenceGraphError,
 )
 from notewitness.core.strict_json import is_sha256_hex, reject_duplicate_keys
+from notewitness.projects.document import finite_float, reject_nonstandard_number
 from notewitness.projects.private_fs import (
+    flush_to_disk,
+    mode_repair_hint,
     open_directory_no_follow,
     trusted_absolute_path,
 )
@@ -32,10 +34,16 @@ _DIRECTORY_MODE = 0o700
 _FILE_MODE = 0o600
 _PROJECT_NAME = "project.json"
 _LOCK_NAME = ".project.lock"
+# Machine imports leave this much free so that review decisions can still be saved.
+REVIEW_RESERVE_BYTES = MAX_PROJECT_BYTES // 10
 
 
 class ProjectStoreError(RuntimeError):
     """A project document cannot be accessed safely."""
+
+
+class ProjectNearlyFullError(ProjectStoreError):
+    """A machine import would use the space kept for review decisions."""
 
 
 class ProjectConflictError(ProjectStoreError):
@@ -84,12 +92,15 @@ class ProjectStore:
         mutation: Mutation,
         *,
         expected_sha256: str | None = None,
+        reserve_bytes: int = 0,
     ) -> ProjectSnapshot:
         """Validate and atomically publish a mutation, optionally compare-and-swap."""
         if expected_sha256 is not None and not is_sha256_hex(expected_sha256):
             raise ProjectConflictError("expected_sha256 must be a lowercase SHA-256 digest")
         with self.locked(), self._open_root() as root_descriptor:
-            return self._mutate_from(root_descriptor, mutation, expected_sha256)
+            return self._mutate_from(
+                root_descriptor, mutation, expected_sha256, reserve_bytes
+            )
 
     def ensure_private_directory(self, name: str) -> Path:
         """Create or verify one allowlisted owner-private runtime directory."""
@@ -131,21 +142,37 @@ class ProjectStore:
         root_descriptor: int,
         mutation: Mutation,
         expected_sha256: str | None,
+        reserve_bytes: int,
     ) -> ProjectSnapshot:
         """Mutate while the caller owns ``locked()``."""
         before = ProjectStore._load_from(root_descriptor)
         if expected_sha256 is not None and before.sha256 != expected_sha256:
             raise ProjectConflictError("project document changed before mutation")
-        candidate = copy.deepcopy(before.payload)
+        candidate = before.payload
         outcome = mutation(candidate)
         if outcome is not None:
             raise ProjectStoreError("mutation must update its payload in place and return None")
         _validate_payload(candidate)
         raw = _serialize(candidate)
+        if reserve_bytes:
+            _require_free_reserve(root_descriptor, raw, MAX_PROJECT_BYTES - reserve_bytes)
         if len(raw) > MAX_PROJECT_BYTES:
             raise ProjectStoreError(f"project document exceeds {MAX_PROJECT_BYTES} bytes")
         _replace_private_file(root_descriptor, _PROJECT_NAME, raw)
         return ProjectSnapshot(candidate, hashlib.sha256(raw).hexdigest())
+
+
+def _require_free_reserve(root_descriptor: int, raw: bytes, limit: int) -> None:
+    if len(raw) <= limit:
+        return
+    # A repeated import that adds nothing stays possible in a nearly full project.
+    current = _parse_payload(_read_private_regular_file(root_descriptor, _PROJECT_NAME))
+    if len(raw) > len(_serialize(current)):
+        raise ProjectNearlyFullError(
+            "the project file is nearly full: this import needs "
+            f"{len(raw) - limit} more bytes than are free, and the rest is kept for "
+            "review decisions. Start a new project for further recordings."
+        )
 
 
 def _open_existing_private_directory(directory: Path) -> int:
@@ -177,7 +204,9 @@ def _require_private_directory(descriptor: int, label: Path) -> None:
     if metadata.st_uid != os.getuid():
         raise ProjectStoreError("project root must be owned by the current user")
     if stat.S_IMODE(metadata.st_mode) & 0o077:
-        raise ProjectStoreError("project root must deny group and other access")
+        raise ProjectStoreError(
+            f"project directory must deny group and other access: {mode_repair_hint(label)}"
+        )
 
 
 def _read_private_regular_file(directory_descriptor: int, name: str) -> bytes:
@@ -223,7 +252,12 @@ _no_duplicates = reject_duplicate_keys(lambda key: ValueError(f"duplicate object
 
 def _parse_payload(raw: bytes) -> dict[str, Any]:
     try:
-        payload = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicates)
+        payload = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_no_duplicates,
+            parse_constant=reject_nonstandard_number,
+            parse_float=finite_float,
+        )
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
         raise ProjectStoreError(f"project document contains invalid JSON: {exc}") from exc
     if not isinstance(payload, dict):
@@ -241,7 +275,14 @@ def _validate_payload(payload: Mapping[str, Any]) -> None:
 def _serialize(payload: Mapping[str, Any]) -> bytes:
     try:
         return (
-            json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+            json.dumps(
+                payload,
+                ensure_ascii=False,
+                allow_nan=False,
+                separators=(",", ":"),
+                sort_keys=True,
+            )
+            + "\n"
         ).encode("utf-8")
     except (TypeError, ValueError) as exc:
         raise ProjectStoreError(f"project mutation is not JSON serializable: {exc}") from exc
@@ -263,7 +304,7 @@ def _replace_private_file(directory_descriptor: int, name: str, raw: bytes) -> N
         offset = 0
         while offset < len(raw):
             offset += os.write(descriptor, raw[offset:])
-        os.fsync(descriptor)
+        flush_to_disk(descriptor)
         os.close(descriptor)
         descriptor = None
         os.replace(

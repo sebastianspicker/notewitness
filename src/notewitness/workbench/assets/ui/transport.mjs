@@ -1,8 +1,7 @@
 import {
   escapeHTML,
   humanActor,
-  isMultiSource,
-  sourceName,
+  list,
 } from "/assets/ui/value_utils.mjs";
 import {
   formatTime,
@@ -11,35 +10,65 @@ import {
 } from "/assets/ui/timeline_utils.mjs";
 
 export function renderTransport(state) {
-  const recording = state.recorder?.state === "recording";
-  const saving = state.captureState === "saving";
   const current = Number(state.media?.currentTime || 0);
-  const multi = isMultiSource(state);
-  const musical = hasMusicalTime(state);
-  const musicalLabel = musical ? (musicalTimeAt(state, current) || "unmetered") : "";
-  return `<footer class="transport ${multi ? "is-multi-source" : "is-single-source"}" aria-label="Playback and recording controls">
-    <div class="record-group rec">
-      <button class="record-button ${recording ? "is-recording" : ""}" data-action="record"
-        aria-label="${recording ? "Stop and save recording" : "Start local recording"}"
-        ${humanActor(state) && !saving ? "" : "disabled"}><span aria-hidden="true"></span></button>
-      <div>
-        <strong data-record-label>${saving ? "Saving recording…" : recording ? "Recording locally" : "New local take"}</strong>
-        <span data-record-duration>${recording ? "00:00" : "Microphone off"}</span>
-      </div>
-      <button class="text-button" data-action="cancel-recording" ${recording ? "" : "hidden"}>Discard</button>
-    </div>
+  const musical = hasMusicalTime(state) ? (musicalTimeAt(state, current) || "unmetered") : "";
+  const ready = state.activeSourceId ? "" : "disabled";
+  return `<div class="transport" role="group" aria-label="Playback and recording">
     <div class="playback-controls">
-      <button data-action="seek-back" aria-label="Seek back five seconds">−5</button>
-      <button class="play-button play" data-action="play" aria-label="Play source" ${state.activeSourceId ? "" : "disabled"}>
-        <span data-play-icon>Play</span>
-      </button>
-      <button data-action="seek-forward" aria-label="Seek forward five seconds">+5</button>
+      <button class="transport-button" data-action="seek-back" aria-label="Back five seconds" ${ready}>−5 s</button>
+      <button class="play-button" data-action="play" aria-label="Play recording" ${ready}><span data-play-icon>Play</span></button>
+      <button class="transport-button" data-action="seek-forward" aria-label="Forward five seconds" ${ready}>+5 s</button>
     </div>
-    <div class="playback-clock now">
-      <output data-clock>${formatTime(current)}</output>
-      ${musical
-        ? `<span class="clock-musical-line" data-clock-musical>${escapeHTML(musicalLabel)}</span>`
-        : `<span class="clock-source-line">${escapeHTML(sourceName(state, state.activeSourceId), "No source")}</span>`}
+    <div class="playback-clock">
+      <output data-clock aria-live="off" aria-label="Position in the recording">${formatTime(current)}</output>
+      ${musical ? `<span class="clock-musical-line" data-clock-musical>${escapeHTML(musical)}</span>` : ""}
     </div>
-  </footer>`;
+    <div class="view-controls" role="group" aria-label="Zoom and tracks">
+      <span class="view-label">Zoom</span>
+      <button class="transport-button" data-action="zoom-out" aria-label="Zoom out">−</button>
+      <button class="transport-button" data-action="zoom-in" aria-label="Zoom in">+</button>
+      <button class="transport-button" data-action="zoom-fit">Whole recording</button>
+      <button class="transport-button" data-action="zoom-span">Selection</button>
+      ${renderTrackPicker(state)}
+    </div>
+    <button class="transport-button bookmark-action" data-action="open-bookmark"
+      ${humanActor(state) && state.activeSourceId ? "" : "disabled"}>Bookmark</button>
+    ${renderRecorder(state)}
+  </div>`;
+}
+
+function renderTrackPicker(state) {
+  const lanes = list(state.data?.timeline?.lanes);
+  if (!lanes.length) return "";
+  return `<details class="lane-picker"><summary>Tracks</summary>
+    <fieldset><legend>Visible tracks</legend>${lanes.map((lane) => `<label>
+      <input type="checkbox" data-lane-kind="${escapeHTML(lane.kind)}" ${state.visibleLaneKinds.has(lane.kind) ? "checked" : ""}>
+      ${escapeHTML(lane.label)}</label>`).join("")}</fieldset></details>`;
+}
+
+const RECORD_LABELS = new Map([
+  ["starting", "Starting…"],
+  ["recording", "Stop and save"],
+  ["saving", "Saving…"],
+]);
+
+export function renderRecorder(state) {
+  const phase = state.captureState || "idle";
+  if (phase === "failed") {
+    return `<div class="record-group is-failed" role="group" aria-label="Recording that is not saved yet">
+      <span class="record-unsaved" title="${escapeHTML(state.take?.error, "")}">Recording not saved</span>
+      <button class="transport-button" data-action="save-take">Save again</button>
+      <button class="transport-button" data-action="download-take">Download</button>
+      <button class="text-button" data-action="discard-take">Discard</button>
+    </div>`;
+  }
+  const recording = phase === "recording";
+  // While it starts or saves, the button keeps the focus and ignores clicks.
+  const waiting = phase === "starting" || phase === "saving";
+  const unavailable = waiting ? 'aria-disabled="true"' : recording || humanActor(state) ? "" : "disabled";
+  return `<div class="record-group">
+    <button class="record-button ${recording ? "is-recording" : ""}" data-action="record" ${unavailable}><i aria-hidden="true"></i><span>${RECORD_LABELS.get(phase) || "Record"}</span></button>
+    <span data-record-duration></span>
+    ${recording ? '<button class="text-button" data-action="discard-take">Discard</button>' : ""}
+  </div>`;
 }

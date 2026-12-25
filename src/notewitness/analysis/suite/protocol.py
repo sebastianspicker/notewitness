@@ -25,7 +25,8 @@ from notewitness.core.strict_json import reject_duplicate_keys
 from notewitness.core.time import MediaSpan
 
 
-MAX_JSON_BYTES = 2 * 1024 * 1024
+MAX_REQUEST_BYTES = 2 * 1024 * 1024
+MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 MAX_JSON_DEPTH = 32
 MAX_JSON_ITEMS = 50_000
 MAX_STRING_CHARS = 4_096
@@ -40,12 +41,12 @@ def parse_batch(
     request: Any,
     adapter: Any,
 ) -> AnalysisBatch:
-    if len(raw.encode("utf-8")) > MAX_JSON_BYTES:
+    if len(raw.encode("utf-8")) > MAX_RESPONSE_BYTES:
         raise AnalysisCLIError("Analysis CLI JSON output exceeds the bounded contract.")
     try:
         payload = json.loads(raw, object_pairs_hook=unique_object)
         payload = json_value(payload, "output")
-    except (json.JSONDecodeError, RecursionError, AnalysisCLIError) as exc:
+    except (ValueError, RecursionError, AnalysisCLIError) as exc:
         raise AnalysisCLIError("Analysis CLI did not emit valid JSON.") from exc
     expect_keys(
         payload,
@@ -317,9 +318,13 @@ def nullable_number(value: Any, label: str) -> float | None:
         return None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise AnalysisCLIError(f"{label} must be a finite number or null.")
-    if not math.isfinite(value):
+    try:
+        number = float(value)
+    except OverflowError as exc:
+        raise AnalysisCLIError(f"{label} must be a finite number or null.") from exc
+    if not math.isfinite(number):
         raise AnalysisCLIError(f"{label} must be a finite number or null.")
-    return float(value)
+    return number
 
 
 def nullable_integer_in_range(
@@ -370,7 +375,7 @@ def json_bytes(value: Any, label: str) -> bytes:
         ).encode("utf-8")
     except (TypeError, ValueError) as exc:
         raise AnalysisCLIError(f"{label} is not JSON-safe.") from exc
-    if len(encoded) > MAX_JSON_BYTES:
+    if len(encoded) > MAX_REQUEST_BYTES:
         raise AnalysisCLIError(f"{label} exceeds the bounded JSON contract.")
     return encoded
 

@@ -198,7 +198,7 @@ CAPABILITIES = (
         "instrument_diarization",
         "music_evidence",
         "v0.2",
-        CapabilityLevel.AVAILABLE,
+        CapabilityLevel.CONTRACT_READY,
         "Represent time-bounded instrument activity with anonymous run-local track IDs.",
         "notewitness.core.analysis.analysis.AnalysisStage.INSTRUMENT_DIARIZATION",
         "Class-activity tracks do not prove performer identity or separate simultaneous "
@@ -442,7 +442,7 @@ def profile_readiness(profile: str) -> dict[str, Any]:
         "required": list(required_ids),
         "missing": list(missing),
         "note": (
-            "Implemented surfaces are listed separately from runtime-probed external "
-            "engines; profile parity is not claimed while required capabilities are missing."
+            "This is a fixed list of what the package contains. It does not check "
+            "installed tools; runtime-doctor probes those."
         ),
     }

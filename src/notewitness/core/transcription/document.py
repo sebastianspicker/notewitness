@@ -69,7 +69,11 @@ def _is_non_boolean_int(value: object) -> bool:
 def _require_cluster(value: object) -> None:
     if value is None:
         return
-    _require_identifier(value, "anonymous_speaker_cluster")
+    # A role such as "anonymous speaker S1" has spaces; nothing else is relaxed.
+    _require_identifier(
+        value.replace(" ", "") if isinstance(value, str) else value,
+        "anonymous_speaker_cluster",
+    )
 
 
 @dataclass(frozen=True, slots=True)

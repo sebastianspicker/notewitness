@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from notewitness.core.evidence.contract import ID_PATTERN, is_human_evidence_author
 from notewitness.projects.store import ProjectSnapshot, ProjectStore
 
 
@@ -35,6 +36,16 @@ def add_project_actor(
         raise TranscriptReviewError("Actor ID and role must not be empty.")
     if len(actor_id) > MAX_ACTOR_FIELD_CHARS or len(role) > MAX_ACTOR_FIELD_CHARS:
         raise TranscriptReviewError("Actor ID and role must be bounded.")
+    if not ID_PATTERN.fullmatch(actor_id):
+        raise TranscriptReviewError(
+            "Actor ID must start with a letter and contain only letters, digits, "
+            "'.', '_', ':' and '-', for example actor:anna."
+        )
+    if not is_human_evidence_author({"id": actor_id, "role": role.strip()}):
+        raise TranscriptReviewError(
+            f"The role {role.strip()!r} is reserved for software. "
+            "Choose a role such as teacher, student or researcher."
+        )
     if visibility not in {"restricted", "project", "public"}:
         raise TranscriptReviewError("Actor visibility is invalid.")
     actor: dict[str, Any] = {

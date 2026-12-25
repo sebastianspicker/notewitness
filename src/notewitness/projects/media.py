@@ -5,13 +5,20 @@ from __future__ import annotations
 import contextlib
 from dataclasses import dataclass
 import errno
+import fcntl
 import hashlib
 import os
 from pathlib import Path, PurePosixPath
+import re
 import stat
 from typing import Protocol
 
-from notewitness.projects.private_fs import is_owner_private, trusted_absolute_path
+from notewitness.projects.private_fs import (
+    flush_to_disk,
+    is_owner_private,
+    mode_repair_hint,
+    trusted_absolute_path,
+)
 from notewitness.projects.store import ProjectSnapshot, ProjectStore, ProjectStoreError
 
 
@@ -21,6 +28,7 @@ _CHUNK_SIZE = 1024 * 1024
 # keeping one ingest transaction bounded against accidental or hostile inputs.
 MAX_INGEST_BYTES = 20 * 1024 * 1024 * 1024
 _INGEST_FREE_SPACE_MARGIN = 16 * 1024 * 1024
+_STAGING_NAME = re.compile(r"\.ingest-\d+-[0-9a-f]{64}\.tmp", re.ASCII)
 
 
 class MediaIngestError(RuntimeError):
@@ -183,10 +191,14 @@ def _ingest_media(
     try:
         store.load()
         with store._open_root() as root_descriptor:
-            media_descriptor = _open_private_media_directory(root_descriptor)
+            media_descriptor = _open_private_media_directory(root_descriptor, store.root)
             try:
-                digest, byte_count, destination_name = _stream_copy(
-                    source_path, media_descriptor, source_descriptor=source_descriptor, source_name=source_name
+                digest, byte_count, destination_name, published = _stream_copy(
+                    store,
+                    source_path,
+                    media_descriptor,
+                    source_descriptor=source_descriptor,
+                    source_name=source_name,
                 )
             finally:
                 os.close(media_descriptor)
@@ -208,6 +220,9 @@ def _ingest_media(
             )
 
             def publish(payload: dict[str, object]) -> None:
+                # Under the project lock: a parallel failed ingest may have removed it.
+                if not (store.root / relative_path).is_file():
+                    raise MediaIngestError("the copied media file is gone; run the ingest again")
                 _append_records(
                     payload,
                     source_id=source_id,
@@ -220,9 +235,9 @@ def _ingest_media(
                     publication_hook(payload, publication)
 
             project = store.mutate(publish)
-        except Exception:
-            with store._open_root() as root_descriptor:
-                _unlink_new_media(root_descriptor, destination_name)
+        except BaseException:
+            if published:
+                _discard_unrecorded_media(store, destination_name)
             raise
     except (OSError, ProjectStoreError) as exc:
         raise MediaIngestError(str(exc)) from exc
@@ -281,7 +296,7 @@ def _append_records(
     )
 
 
-def _open_private_media_directory(root_descriptor: int) -> int:
+def _open_private_media_directory(root_descriptor: int, root: Path) -> int:
     descriptor = os.open(
         "media", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_descriptor
     )
@@ -291,7 +306,8 @@ def _open_private_media_directory(root_descriptor: int) -> int:
             not stat.S_ISDIR(info.st_mode)
             or not is_owner_private(info)
         ):
-            raise MediaIngestError("project media directory must be owner-private")
+            hint = mode_repair_hint(root / "media") if info.st_uid == os.getuid() else root
+            raise MediaIngestError(f"project media directory must be owner-private: {hint}")
         return descriptor
     except BaseException:
         os.close(descriptor)
@@ -299,12 +315,14 @@ def _open_private_media_directory(root_descriptor: int) -> int:
 
 
 def _stream_copy(
+    store: ProjectStore,
     source_path: Path | None,
     media_descriptor: int,
     *,
     source_descriptor: int | None,
     source_name: str,
-) -> tuple[str, int, str]:
+) -> tuple[str, int, str, bool]:
+    """Copy into ``media/``; the last value says whether this call published the file."""
     if source_descriptor is None:
         if source_path is None:
             raise MediaIngestError("source path or descriptor is required")
@@ -319,20 +337,25 @@ def _stream_copy(
         source_info = os.fstat(source_descriptor)
         if not stat.S_ISREG(source_info.st_mode):
             raise MediaIngestError("source descriptor must be a regular file")
-        _require_ingest_capacity(source_info, media_descriptor)
         suffix = _safe_suffix(source_name)
         os.lseek(source_descriptor, 0, os.SEEK_SET)
-        # Reserve a stable digest-derived filename only after hash streaming into
-        # a private staging file.  The final link operation remains O_EXCL-safe.
-        staging_name = (
-            f".ingest-{os.getpid()}-{hashlib.sha256(os.urandom(32)).hexdigest()}.tmp"
-        )
-        destination_descriptor = os.open(
-            staging_name,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-            _FILE_MODE,
-            dir_fd=media_descriptor,
-        )
+        # The project lock keeps a parallel ingest from removing a staging file
+        # between its creation and its own lock.
+        with store.locked():
+            _remove_stale_staging(media_descriptor)
+            _require_ingest_capacity(source_info, media_descriptor)
+            # Reserve a stable digest-derived filename only after hash streaming
+            # into a private staging file.  The final link remains O_EXCL-safe.
+            staging_name = (
+                f".ingest-{os.getpid()}-{hashlib.sha256(os.urandom(32)).hexdigest()}.tmp"
+            )
+            destination_descriptor = os.open(
+                staging_name,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                _FILE_MODE,
+                dir_fd=media_descriptor,
+            )
+            fcntl.flock(destination_descriptor, fcntl.LOCK_EX)
         os.fchmod(destination_descriptor, _FILE_MODE)
         digest, byte_count = _copy_and_hash(
             source_descriptor, destination_descriptor, source_info.st_size
@@ -342,26 +365,96 @@ def _stream_copy(
             raise MediaIngestError("source file changed while it was being copied")
         if byte_count <= 0:
             raise MediaIngestError("source media must not be empty")
-        os.fsync(destination_descriptor)
-        os.close(destination_descriptor)
-        destination_descriptor = None
+        flush_to_disk(destination_descriptor)
         destination_name = f"{digest}{suffix}"
-        _link_staged_media(media_descriptor, staging_name, destination_name)
-        linked_destination = True
+        try:
+            _link_staged_media(media_descriptor, staging_name, destination_name)
+            linked_destination = True
+        except MediaIngestError:
+            if not _is_adoptable(store, media_descriptor, destination_name, digest):
+                raise
         os.unlink(staging_name, dir_fd=media_descriptor)
         staging_name = None
         os.fsync(media_descriptor)
-        return digest, byte_count, destination_name
+        return digest, byte_count, destination_name, linked_destination
     except BaseException:
         if linked_destination and destination_name is not None:
-            _unlink_if_present(media_descriptor, destination_name)
+            _discard_unrecorded_media(store, destination_name)
         raise
     finally:
+        # Closing releases the staging lock, so it happens after the name is gone.
         if destination_descriptor is not None:
             os.close(destination_descriptor)
         if staging_name is not None:
             _unlink_if_present(media_descriptor, staging_name)
         os.close(source_descriptor)
+
+
+def _is_staging_name(name: str) -> bool:
+    return _STAGING_NAME.fullmatch(name) is not None
+
+
+def _remove_stale_staging(media_descriptor: int) -> None:
+    """Delete staging copies that no running ingest holds."""
+    for name in os.listdir(media_descriptor):
+        if _is_staging_name(name):
+            # A busy or unreadable leftover must not stop the new ingest.
+            with contextlib.suppress(OSError):
+                _remove_if_unlocked(media_descriptor, name)
+
+
+def _remove_if_unlocked(media_descriptor: int, name: str) -> None:
+    descriptor = os.open(
+        name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=media_descriptor
+    )
+    try:
+        info = os.fstat(descriptor)
+        if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid():
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os.unlink(name, dir_fd=media_descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _is_adoptable(
+    store: ProjectStore, media_descriptor: int, name: str, digest: str
+) -> bool:
+    """Whether an existing file is this recording, left unrecorded by a crash."""
+    try:
+        descriptor = os.open(
+            name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=media_descriptor
+        )
+    except OSError:
+        return False
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or not is_owner_private(info):
+            return False
+        existing = hashlib.sha256()
+        while chunk := os.read(descriptor, _CHUNK_SIZE):
+            existing.update(chunk)
+    finally:
+        os.close(descriptor)
+    return existing.hexdigest() == digest and not _is_recorded(store, name)
+
+
+def _is_recorded(store: ProjectStore, name: str) -> bool:
+    return any(
+        isinstance(source, dict) and source.get("uri") == f"media/{name}"
+        for source in store.load().payload["sources"]
+    )
+
+
+def _discard_unrecorded_media(store: ProjectStore, name: str) -> None:
+    """Delete a file this ingest published, unless the project may refer to it."""
+    # When the project cannot be reloaded, keeping the file is the safe choice.
+    with (
+        contextlib.suppress(OSError, ProjectStoreError, MediaIngestError),
+        store.locked(),
+        store._open_root() as root_descriptor,
+    ):
+        if not _is_recorded(store, name):
+            _unlink_new_media(root_descriptor, store.root, name)
 
 
 def _require_ingest_capacity(source_info: os.stat_result, media_descriptor: int) -> None:
@@ -436,7 +529,9 @@ def _open_explicit_regular_file(source: Path) -> int:
             raise MediaIngestError("source path must be a regular file")
         return descriptor
     except OSError as exc:
-        if exc.errno in {errno.ELOOP, errno.ENOENT, errno.ENOTDIR}:
+        if exc.errno == errno.ENOENT:
+            raise MediaIngestError(f"file not found: {absolute}") from exc
+        if exc.errno in {errno.ELOOP, errno.ENOTDIR}:
             raise MediaIngestError("source path must not contain symlinks") from exc
         raise
     finally:
@@ -453,8 +548,8 @@ def _same_source_snapshot(before: os.stat_result, after: os.stat_result) -> bool
     )
 
 
-def _unlink_new_media(root_descriptor: int, name: str) -> None:
-    descriptor = _open_private_media_directory(root_descriptor)
+def _unlink_new_media(root_descriptor: int, root: Path, name: str) -> None:
+    descriptor = _open_private_media_directory(root_descriptor, root)
     try:
         os.unlink(name, dir_fd=descriptor)
         os.fsync(descriptor)

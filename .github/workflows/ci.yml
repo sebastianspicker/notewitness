@@ -60,7 +60,9 @@ jobs:
           from pathlib import Path
           from notewitness.workbench import server
           root = Path(server.__file__).with_name("assets")
-          for name in ("index.html", "app.css", "app.js", "ui/shell.mjs", "pitch_estimator.mjs", "notewitness-mark.svg"):
+          for name in ("index.html", "app.css", "app.js", "ui/shell.mjs", "js/waveform.mjs", "js/timeline_view.mjs",
+                       "styles/tokens.css", "fonts/atkinson-hyperlegible-next.woff2",
+                       "pitch_estimator.mjs", "notewitness-mark.svg"):
               if not root.joinpath(name).is_file():
                   raise SystemExit(f"missing installed GUI asset: {name}")
           PY

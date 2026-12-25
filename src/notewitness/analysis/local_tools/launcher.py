@@ -33,9 +33,10 @@ def main(argv: list[str] | None = None) -> int:
         cpu_seconds = int(values[1])
     except ValueError:
         return _fail()
+    maximum_cpu_seconds = MAX_TOOL_TIMEOUT_SECONDS * (os.cpu_count() or 1)
     command = values[3:]
     if (
-        not 2 <= cpu_seconds <= MAX_TOOL_TIMEOUT_SECONDS
+        not 2 <= cpu_seconds <= maximum_cpu_seconds
         or not command
         or not os.path.isabs(command[0])
         or any("\x00" in value for value in command)
@@ -51,7 +52,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         resource.setrlimit(
             resource.RLIMIT_CPU,
-            (cpu_seconds, min(MAX_TOOL_TIMEOUT_SECONDS, cpu_seconds + 1)),
+            (cpu_seconds, min(maximum_cpu_seconds, cpu_seconds + 1)),
         )
         os.execve(command[0], command, os.environ)
     except (OSError, ValueError):

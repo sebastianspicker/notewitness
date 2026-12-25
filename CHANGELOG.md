@@ -9,6 +9,48 @@ identifiers.
 
 ## [Unreleased]
 
+- New workbench interface, logo, demo, and tour page. The recording's waveform
+  and all tracks share one time axis with playback directly below; a suggestion
+  can be played and looped as exactly its span; the decision sits beside the
+  list. Suggestions are open brackets, accepted evidence is a solid block.
+  Newsreader is no longer bundled.
+- Decisions about suggestions can be taken back (`POST /api/review/withdraw`, `Undo`, and `Back to
+  review`). Lesson notes, links, practice tasks, statistics, and exports all
+  follow the decision that counts now.
+- Changed: `export-music` and the workbench export accepted notes only. Add
+  `--include-suggestions` for unreviewed notes; in MIDI they get tracks marked
+  `(unreviewed)`, and up to 15 tracks have
+  a channel each.
+- Transcripts and exports name speakers by role or as anonymous speakers. A
+  speech segment is linked to the speaker whose turns together overlap it
+  longest.
+- A browser recording is kept in the tab until it is saved, stops shortly before
+  the two-hour limit, and can be saved again or downloaded after an error.
+- Interrupted imports and `init` runs can be repeated; copies left behind are
+  removed. Imports check free disk space before the upload.
+- `project.json` is stored without indentation, and the last tenth of its 8 MiB
+  is kept free for review decisions. Numbers that are not finite are refused.
+- Transcripts whose speech runs past an estimated duration are kept instead of
+  failing the run. Failed runs say why and whether trying again can help.
+- `analyze-local --stage-parameters FILE` passes settings to single stages, which
+  the PANNs bridges need. `continuous_pitch` runs only when it is named.
+- Local tools may keep all processor cores busy until their timeout; Whisper with
+  many threads is no longer stopped early.
+- Analysis programs can use an approved FFmpeg (`ffmpeg_path`, `--ffmpeg-path`) to
+  read compressed recordings, and may answer with up to 8 MiB instead of 2 MiB.
+- The workbench can be restarted at once with the same `--port`.
+- Analysis jobs survive the computer's sleep, renew their lease between short
+  chunks, accept chunks with nothing to report, and name the limit when results
+  do not fit. Jobs enqueued before this version have to be enqueued again.
+- The pyannote, PANNs, and Basic Pitch bridges keep provider messages out of
+  their JSON output, report provider errors, and pass on Basic Pitch pitch bends
+  in the correct unit.
+- Closing the workbench stops uploads and running tools and always frees its
+  port; SIGTERM and SIGHUP do the same as Ctrl-C. Malformed requests get an
+  answer. Runtime configuration errors name the field.
+- The tuner no longer reads low notes sharp.
+- `scripts/check_source.py` compiles all modules and checks the import rules;
+  the public-hygiene gate also refuses project documents, runs, and exports.
 - Honor human review decisions everywhere: `review-accept` refuses a
   suggestion that was already rejected; transcript and music exports skip
   rejected suggestions; rejected speaker alignments no longer label speakers;

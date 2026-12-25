@@ -7,6 +7,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from notewitness.core.evidence.decisions import ReviewDecisions
 from notewitness.core.lesson.model import (
     EvidenceExcerpt,
     EvidenceTopic,
@@ -20,7 +21,7 @@ from notewitness.lessons.lesson_projection_events import (
     is_accepted_record,
     unique_anchors,
 )
-from notewitness.lessons.review_rules import latest_event_ids, reviewed_record_ids
+from notewitness.lessons.review_rules import reviewed_record_ids
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,13 +40,20 @@ def project_relations(
     targets: Mapping[str, Mapping[str, Any]],
     actors: Mapping[str, Mapping[str, Any]],
     anchors_by_event: Mapping[str, tuple[EvidenceAnchor, ...]],
-    revisions: Iterable[Mapping[str, Any]] = (),
+    revisions: Iterable[Mapping[str, Any]],
+    decisions: ReviewDecisions,
+    speaker_roles_by_event: Mapping[str, str],
 ) -> RelationProjection:
     relation_records = tuple(relations)
     reviewed_suggestion_ids = reviewed_record_ids(revisions, "supersede", "reject")
-    latest = latest_event_ids(events)
+    # A link whose evidence was rejected or withdrawn has nothing to stand on.
+    relation_records = tuple(
+        relation for relation in relation_records if _is_supported(relation, decisions)
+    )
     accepted_relations = tuple(
-        relation for relation in relation_records if is_accepted_record(relation)
+        relation
+        for relation in relation_records
+        if is_accepted_record(relation) and _has_accepted_evidence(relation, events, decisions)
     )
     other_relations = tuple(
         relation
@@ -56,7 +64,7 @@ def project_relations(
     moments = tuple(
         sorted(
             (
-                relation_moment(relation, events, targets, anchors_by_event, latest)
+                relation_moment(relation, events, targets, anchors_by_event, decisions)
                 for relation in accepted_relations
             ),
             key=moment_sort_key,
@@ -67,17 +75,18 @@ def project_relations(
         suggestions=tuple(
             sorted(
                 (
-                    relation_moment(relation, events, targets, anchors_by_event, latest)
+                    relation_moment(relation, events, targets, anchors_by_event, decisions)
                     for relation in other_relations
                 ),
                 key=moment_sort_key,
             )
         ),
         feedback=feedback_excerpts(
-            accepted_relations, events, actors, anchors_by_event, latest
+            accepted_relations, events, actors, anchors_by_event, decisions,
+            speaker_roles_by_event,
         ),
         practice_tasks=practice_tasks(
-            accepted_relations, events, anchors_by_event, latest
+            accepted_relations, events, anchors_by_event, decisions
         ),
         topics=score_topics(targets.values()),
         revised_relation_ids=tuple(
@@ -88,12 +97,40 @@ def project_relations(
     )
 
 
+def _event_references(relation: Mapping[str, Any]) -> tuple[tuple[str, str], ...]:
+    return tuple(
+        (str(argument.get("role")), str(argument.get("ref_id")))
+        for argument in relation.get("arguments", [])
+        if isinstance(argument, Mapping) and argument.get("ref_kind") == "event"
+    )
+
+
+def _is_supported(relation: Mapping[str, Any], decisions: ReviewDecisions) -> bool:
+    return all(
+        decisions.current(event_id) is not None
+        for _role, event_id in _event_references(relation)
+    )
+
+
+def _has_accepted_evidence(
+    relation: Mapping[str, Any],
+    events: Mapping[str, Mapping[str, Any]],
+    decisions: ReviewDecisions,
+) -> bool:
+    """An accepted link must not carry unreviewed text into the notes."""
+    return all(
+        events.get(current, {}).get("review_status") != "machine_suggested"
+        for _role, event_id in _event_references(relation)
+        if (current := decisions.current(event_id)) is not None
+    )
+
+
 def relation_moment(
     relation: Mapping[str, Any],
     events: Mapping[str, Mapping[str, Any]],
     targets: Mapping[str, Mapping[str, Any]],
     anchors_by_event: Mapping[str, tuple[EvidenceAnchor, ...]],
-    latest: Mapping[str, str],
+    decisions: ReviewDecisions,
 ) -> PedagogicalMoment:
     event_ids: list[str] = []
     target_ids: list[str] = []
@@ -104,7 +141,7 @@ def relation_moment(
             continue
         ref_id = str(argument.get("ref_id", ""))
         if argument.get("ref_kind") == "event":
-            ref_id = latest.get(ref_id, ref_id)
+            ref_id = decisions.current(ref_id) or ref_id
         if argument.get("ref_kind") == "event" and ref_id in events:
             event_ids.append(ref_id)
             labels.append(text_body(events[ref_id]) or ref_id)
@@ -114,7 +151,8 @@ def relation_moment(
             anchors.append(anchor_from_target(targets[ref_id]))
     relation_type = str(relation["type"])
     confidence = relation.get("confidence")
-    detail = " → ".join(labels) if labels else "linked evidence"
+    # Several roles may name the same event; its text is shown once.
+    detail = " → ".join(dict.fromkeys(labels)) or "linked evidence"
     return PedagogicalMoment(
         relation_id=str(relation["id"]),
         relation_type=relation_type,
@@ -139,23 +177,19 @@ def moment_sort_key(moment: PedagogicalMoment) -> tuple[int, str]:
 
 
 def event_ids_for_role(
-    relations: Iterable[Mapping[str, Any]],
-    relation_type: str,
-    role: str,
-    latest: Mapping[str, str],
+    relations: Iterable[Mapping[str, Any]], relation_type: str, role: str
 ) -> tuple[str, ...]:
-    ids: list[str] = []
-    for relation in relations:
-        if relation.get("type") != relation_type:
-            continue
-        for argument in relation.get("arguments", []):
-            if (
-                isinstance(argument, Mapping)
-                and argument.get("ref_kind") == "event"
-                and argument.get("role") == role
-            ):
-                ids.append(latest.get(str(argument["ref_id"]), str(argument["ref_id"])))
-    return tuple(dict.fromkeys(ids))
+    """Return the event IDs as the relations name them, not their newest versions."""
+
+    return tuple(
+        dict.fromkeys(
+            event_id
+            for relation in relations
+            if relation.get("type") == relation_type
+            for reference_role, event_id in _event_references(relation)
+            if reference_role == role
+        )
+    )
 
 
 def feedback_excerpts(
@@ -163,18 +197,25 @@ def feedback_excerpts(
     events: Mapping[str, Mapping[str, Any]],
     actors: Mapping[str, Mapping[str, Any]],
     anchors_by_event: Mapping[str, tuple[EvidenceAnchor, ...]],
-    latest: Mapping[str, str],
+    decisions: ReviewDecisions,
+    speaker_roles_by_event: Mapping[str, str],
 ) -> tuple[EvidenceExcerpt, ...]:
-    feedback_ids = event_ids_for_role(relations, "feedback_on", "feedback", latest)
+    feedback_ids = dict.fromkeys(
+        decisions.current(event_id) or event_id
+        for event_id in event_ids_for_role(relations, "feedback_on", "feedback")
+    )
     excerpts = []
     for event_id in feedback_ids:
         event = events[event_id]
         actor_id = str(event["actor_id"])
+        actor_role = str(actors.get(actor_id, {}).get("role", "unknown"))
+        if actor_role == "unknown":
+            actor_role = speaker_roles_by_event.get(event_id, actor_role)
         excerpts.append(
             EvidenceExcerpt(
                 event_id=event_id,
                 text=text_body(event),
-                actor_role=str(actors.get(actor_id, {}).get("role", "unknown")),
+                actor_role=actor_role,
                 anchors=anchors_by_event[event_id],
                 review_status=str(event["review_status"]),
                 layer=str(event["layer"]),
@@ -194,7 +235,7 @@ def practice_tasks(
     relations: Iterable[Mapping[str, Any]],
     events: Mapping[str, Mapping[str, Any]],
     anchors_by_event: Mapping[str, tuple[EvidenceAnchor, ...]],
-    latest: Mapping[str, str],
+    decisions: ReviewDecisions,
 ) -> tuple[PracticeTask, ...]:
     tasks: list[PracticeTask] = []
     completion_state = _practice_completion_state(events.values())
@@ -204,10 +245,10 @@ def practice_tasks(
         # The task ID stays on the assigned event so completion survives revisions;
         # text and anchors come from its latest revision.
         assignment_ids = event_ids_for_role(
-            (relation,), relation["type"], "assignment", {}
+            (relation,), relation["type"], "assignment"
         )
         for assigned_id in assignment_ids:
-            event_id = latest.get(assigned_id, assigned_id)
+            event_id = decisions.current(assigned_id) or assigned_id
             event = events[event_id]
             if not is_accepted_record(event):
                 continue

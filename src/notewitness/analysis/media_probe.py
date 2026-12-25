@@ -26,14 +26,8 @@ class MediaProbeError(RuntimeError):
 @dataclass(frozen=True, slots=True)
 class ProbedMedia:
     duration_us: int
-    byte_count: int
-    format_names: tuple[str, ...]
     audio_stream_count: int
     video_stream_count: int
-    audio_codecs: tuple[str, ...]
-    video_codecs: tuple[str, ...]
-    sample_rates_hz: tuple[int, ...]
-    channel_counts: tuple[int, ...]
 
     @property
     def kind(self) -> str:
@@ -70,8 +64,7 @@ class FFprobeMediaProbe:
                 "-v",
                 "error",
                 "-show_entries",
-                ("format=duration,format_name:"
-                "stream=codec_type,codec_name,duration,sample_rate,channels"),
+                "format=duration:stream=codec_type,duration:stream_disposition=attached_pic",
                 "-of",
                 "json",
                 str(source),
@@ -96,7 +89,9 @@ class FFprobeMediaProbe:
         video = tuple(
             item
             for item in streams
-            if isinstance(item, dict) and item.get("codec_type") == "video"
+            if isinstance(item, dict)
+            and item.get("codec_type") == "video"
+            and not _is_attached_picture(item)
         )
         if not audio:
             raise MediaProbeError("Imported teaching media requires an audio stream.")
@@ -104,26 +99,17 @@ class FFprobeMediaProbe:
         duration_us = round(duration * 1_000_000)
         if not 0 < duration_us <= MAX_MEDIA_DURATION_US:
             raise MediaProbeError("Media duration is outside the supported 48-hour bound.")
-        format_names = tuple(
-            sorted(
-                {
-                    value.strip()
-                    for value in str(media_format.get("format_name", "")).split(",")
-                    if value.strip()
-                }
-            )
-        )
         return ProbedMedia(
             duration_us=duration_us,
-            byte_count=source.stat().st_size,
-            format_names=format_names,
             audio_stream_count=len(audio),
             video_stream_count=len(video),
-            audio_codecs=_strings(audio, "codec_name"),
-            video_codecs=_strings(video, "codec_name"),
-            sample_rates_hz=_positive_integers(audio, "sample_rate"),
-            channel_counts=_positive_integers(audio, "channels"),
         )
+
+
+def _is_attached_picture(stream: dict[str, Any]) -> bool:
+    """Cover art is listed as a video stream but does not make the file a video."""
+    disposition = stream.get("disposition")
+    return isinstance(disposition, dict) and disposition.get("attached_pic") == 1
 
 
 def _validated_source(path: Path) -> Path:
@@ -168,29 +154,3 @@ def _duration_seconds(
     if not parsed:
         raise MediaProbeError("FFprobe did not report a positive finite duration.")
     return max(parsed)
-
-
-def _strings(records: tuple[dict[str, Any], ...], field: str) -> tuple[str, ...]:
-    return tuple(
-        sorted(
-            {
-                value
-                for record in records
-                if isinstance((value := record.get(field)), str) and value
-            }
-        )
-    )
-
-
-def _positive_integers(
-    records: tuple[dict[str, Any], ...], field: str
-) -> tuple[int, ...]:
-    values: set[int] = set()
-    for record in records:
-        try:
-            value = int(record.get(field))
-        except (TypeError, ValueError):
-            continue
-        if value > 0:
-            values.add(value)
-    return tuple(sorted(values))

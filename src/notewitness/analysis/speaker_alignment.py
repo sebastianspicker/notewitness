@@ -9,7 +9,12 @@ from pathlib import Path
 from typing import Any
 
 from notewitness.analysis.runs.publication import append_or_require_equal
-from notewitness.projects.store import ProjectStore
+from notewitness.core.evidence.decisions import resolve_decisions
+from notewitness.projects.store import (
+    REVIEW_RESERVE_BYTES,
+    ProjectNearlyFullError,
+    ProjectStore,
+)
 
 
 class SpeakerAlignmentError(RuntimeError):
@@ -21,6 +26,8 @@ class SpeakerAlignmentResult:
     relation_ids: tuple[str, ...]
     added_relation_ids: tuple[str, ...]
     project_sha256: str
+    # Set when the links did not fit; the evidence itself is already saved.
+    skipped_reason: str | None = None
 
 
 _GENERATOR = {
@@ -55,7 +62,7 @@ def align_speech_to_anonymous_speakers(
 
     store = ProjectStore(project_root)
     snapshot = store.load()
-    planned = _planned_relations(snapshot.payload)
+    planned = _open_relations(snapshot.payload)
     if not planned:
         return SpeakerAlignmentResult((), (), snapshot.sha256)
     existing = {
@@ -80,7 +87,7 @@ def align_speech_to_anonymous_speakers(
     def append(payload: dict[str, Any]) -> None:
         # Re-plan under the project lock so concurrent edits never fail the call.
         nonlocal planned
-        planned = _planned_relations(payload)
+        planned = _open_relations(payload)
         present = {
             item.get("id") for item in payload["relations"] if isinstance(item, Mapping)
         }
@@ -99,11 +106,73 @@ def align_speech_to_anonymous_speakers(
                 collection=collection,
             )
 
-    updated = store.mutate(append)
+    try:
+        updated = store.mutate(append, reserve_bytes=REVIEW_RESERVE_BYTES)
+    except ProjectNearlyFullError as exc:
+        return SpeakerAlignmentResult((), (), snapshot.sha256, f"No speaker links: {exc}")
     return SpeakerAlignmentResult(
         tuple(relation["id"] for relation in planned),
         tuple(added),
         updated.sha256,
+    )
+
+
+def _open_relations(payload: Mapping[str, Any]) -> tuple[dict[str, Any], ...]:
+    """The planned links, without second thoughts about speech linked earlier.
+
+    A stored link of the same diarization run stands: an older version may have
+    chosen by another rule, or a person may have rejected it. Only a rejected
+    speaker turn opens the choice again.
+    """
+    relations = payload["relations"]
+    events = {
+        str(item.get("id")): item
+        for item in payload["events"]
+        if isinstance(item, Mapping)
+    }
+    rejected = resolve_decisions(events.values(), payload.get("revisions", ())).rejected
+    linked: set[tuple[str, str]] = set()
+    stored: set[object] = set()
+    for relation in relations:
+        if not isinstance(relation, Mapping) or relation.get("type") != "local:speaker_alignment":
+            continue
+        stored.add(relation.get("id"))
+        speech_id, turn_id = _linked_events(relation)
+        if turn_id in events and turn_id not in rejected:
+            linked.add((speech_id, diarization_run_id(events[turn_id])))
+    planned = []
+    for relation in _planned_relations(payload):
+        speech_id, turn_id = _linked_events(relation)
+        if (
+            relation["id"] in stored
+            or (speech_id, diarization_run_id(events[turn_id])) not in linked
+        ):
+            planned.append(relation)
+    return _keep_existing(tuple(planned), relations)
+
+
+def _linked_events(relation: Mapping[str, Any]) -> tuple[str, str]:
+    references = {
+        str(argument.get("role")): str(argument.get("ref_id"))
+        for argument in relation.get("arguments") or ()
+        if isinstance(argument, Mapping)
+    }
+    return references.get("speech", ""), references.get("speaker_segment", "")
+
+
+def _keep_existing(
+    planned: tuple[dict[str, Any], ...], relations: Iterable[object]
+) -> tuple[dict[str, Any], ...]:
+    """Keep a stored relation that differs only in how its confidence was computed."""
+    existing = {
+        item.get("id"): item for item in relations if isinstance(item, Mapping)
+    }
+    return tuple(
+        dict(current)
+        if (current := existing.get(relation["id"])) is not None
+        and {**current, "confidence": None} == {**relation, "confidence": None}
+        else relation
+        for relation in planned
     )
 
 
@@ -117,9 +186,7 @@ def _planned_relations(payload: Mapping[str, Any]) -> tuple[dict[str, Any], ...]
         str(item["id"]): item
         for item in event_records
     }
-    event_positions = {
-        str(item["id"]): index for index, item in enumerate(event_records)
-    }
+    rejected = resolve_decisions(event_records, payload.get("revisions", ())).rejected
     targets = {
         str(item["id"]): item
         for item in payload.get("targets", ())
@@ -131,6 +198,7 @@ def _planned_relations(payload: Mapping[str, Any]) -> tuple[dict[str, Any], ...]
         if event.get("type") in {"speech", "speech_over_music"}
         and event.get("layer") == "normalized_hypothesis"
         and event.get("review_status") == "machine_suggested"
+        and event["id"] not in rejected
     )
     diarization = tuple(
         event
@@ -139,49 +207,63 @@ def _planned_relations(payload: Mapping[str, Any]) -> tuple[dict[str, Any], ...]
         and event.get("layer") == "normalized_hypothesis"
         and event.get("review_status") == "machine_suggested"
         and _anonymous_cluster(event) is not None
+        and event["id"] not in rejected
     )
-    # Build each speaker event's spans once; sorted by earliest start so the
-    # scan per speech event can stop at the first event starting after it ends.
-    speaker_spans = sorted(
-        (
-            (min(start for _, _, start, _ in spans), spans, event)
-            for event in diarization
-            if (spans := _event_spans(event, targets))
-        ),
-        key=lambda item: item[0],
-    )
-    planned: list[dict[str, Any]] = []
-    for speech_event in sorted(speech, key=lambda item: str(item["id"])):
-        speech_spans = _event_spans(speech_event, targets)
-        speech_duration = sum(end - start for _, _, start, end in speech_spans)
-        if speech_duration <= 0:
-            continue
-        speech_end = max(end for _, _, _, end in speech_spans)
-        scored: list[tuple[int, Mapping[str, Any], str, int]] = []
-        for first_start, spans, speaker_event in speaker_spans:
-            if first_start >= speech_end:
-                break
-            overlap = _total_overlap(speech_spans, spans)
-            if overlap > 0:
-                scored.append(
-                    (
-                        overlap,
-                        speaker_event,
-                        diarization_run_id(speaker_event),
-                        event_positions[str(speaker_event["id"])],
-                    )
+    turns = _latest_run_turns(diarization, targets)
+    speech_spans = [
+        (spans, event)
+        for event in speech
+        if (spans := _event_spans(event, targets))
+    ]
+    # Speech is visited by start time, so turns that ended before one segment
+    # have also ended before every later one and can be skipped for good.
+    speech_spans.sort(key=lambda item: min(start for _, _, start, _ in item[0]))
+    first_open: dict[tuple[str, str], int] = {}
+    winners: dict[str, tuple[Mapping[str, Any], float, list[str]]] = {}
+    for spans, speech_event in speech_spans:
+        speech_start = min(start for _, _, start, _ in spans)
+        speech_end = max(end for _, _, _, end in spans)
+        overlaps: dict[str, int] = {}
+        for key in {(source, stream) for source, stream, _, _ in spans}:
+            entries = turns.get(key, ())
+            index = first_open.get(key, 0)
+            while index < len(entries) and entries[index][1] <= speech_start:
+                index += 1
+            first_open[key] = index
+            while index < len(entries) and entries[index][0] < speech_end:
+                turn_start, turn_end, speaker_id = entries[index]
+                overlap = sum(
+                    max(0, min(end, turn_end) - max(start, turn_start))
+                    for source, stream, start, end in spans
+                    if (source, stream) == key
                 )
-        if not scored:
+                if overlap > 0:
+                    overlaps[speaker_id] = overlaps.get(speaker_id, 0) + overlap
+                index += 1
+        if not overlaps:
             continue
-        latest_run = max(scored, key=lambda item: item[3])[2]
-        current_run = tuple(item for item in scored if item[2] == latest_run)
-        best = max(overlap for overlap, _event, _run, _position in current_run)
-        for overlap, speaker_event, _run, _position in sorted(
-            (item for item in current_run if item[0] == best),
-            key=lambda item: str(item[1]["id"]),
-        ):
-            speech_id = str(speech_event["id"])
-            speaker_id = str(speaker_event["id"])
+        clusters: dict[tuple[str, str | None], int] = {}
+        members: dict[tuple[str, str | None], list[str]] = {}
+        for speaker_id, overlap in overlaps.items():
+            speaker_event = events[speaker_id]
+            cluster = (diarization_run_id(speaker_event), _anonymous_cluster(speaker_event))
+            clusters[cluster] = clusters.get(cluster, 0) + overlap
+            members.setdefault(cluster, []).append(speaker_id)
+        best = max(clusters.values())
+        duration = sum(end - start for _, _, start, end in spans)
+        winners[str(speech_event["id"])] = (
+            speech_event,
+            min(1.0, best / duration),
+            sorted(
+                speaker_id
+                for cluster, total in clusters.items()
+                if total == best
+                for speaker_id in members[cluster]
+            ),
+        )
+    planned: list[dict[str, Any]] = []
+    for speech_id, (speech_event, ratio, speaker_ids) in sorted(winners.items()):
+        for speaker_id in speaker_ids:
             token = hashlib.sha256(
                 f"speaker-alignment-v1\0{speech_id}\0{speaker_id}".encode()
             ).hexdigest()[:32]
@@ -207,12 +289,37 @@ def _planned_relations(payload: Mapping[str, Any]) -> tuple[dict[str, Any], ...]
                     "layer": "normalized_hypothesis",
                     "confidence": {
                         "kind": "temporal_overlap_ratio",
-                        "value": min(1.0, overlap / speech_duration),
+                        "value": ratio,
                     },
                     "review_status": "machine_suggested",
                 }
             )
     return tuple(planned)
+
+
+def _latest_run_turns(
+    diarization: tuple[Mapping[str, Any], ...],
+    targets: Mapping[str, Mapping[str, Any]],
+) -> dict[tuple[str, str], list[tuple[int, int, str]]]:
+    """Turns of the newest diarization run of each source stream, sorted by start.
+
+    Cluster letters are arbitrary per run, so runs must never be mixed.
+    """
+    latest: dict[tuple[str, str], str] = {}
+    spans: list[tuple[tuple[str, str], int, int, str, str]] = []
+    # ``diarization`` is in document order; later runs replace earlier ones.
+    for event in diarization:
+        run = diarization_run_id(event)
+        for source, stream, start, end in _event_spans(event, targets):
+            latest[(source, stream)] = run
+            spans.append(((source, stream), start, end, str(event["id"]), run))
+    turns: dict[tuple[str, str], list[tuple[int, int, str]]] = {}
+    for key, start, end, event_id, run in spans:
+        if latest[key] == run:
+            turns.setdefault(key, []).append((start, end, event_id))
+    for entries in turns.values():
+        entries.sort()
+    return turns
 
 
 def diarization_run_id(event: Mapping[str, Any]) -> str:
@@ -291,15 +398,3 @@ def _has_valid_span_values(
 
 def _is_non_boolean_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
-
-
-def _total_overlap(
-    left: Iterable[tuple[str, str, int, int]],
-    right: Iterable[tuple[str, str, int, int]],
-) -> int:
-    return sum(
-        max(0, min(left_end, right_end) - max(left_start, right_start))
-        for left_source, left_stream, left_start, left_end in left
-        for right_source, right_stream, right_start, right_end in right
-        if (left_source, left_stream) == (right_source, right_stream)
-    )

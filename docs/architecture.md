@@ -80,10 +80,12 @@ flowchart TB
 `ThreadingHTTPServer`) bound to `127.0.0.1`, opens the browser on a single-use
 launch URL, and serves until Ctrl-C. Every request gets its own handler thread;
 reads build a fresh snapshot from `project.json`, writes go through
-`ProjectStore.mutate`. Only when `--runtime-config` is given does the server
-create a `WorkbenchProcessingService`, which takes the project's processing
-lock and starts one background worker thread. That worker claims jobs from
-SQLite and launches each approved tool as a bounded child process. There is no
+`ProjectStore.mutate`, and playback reuses the validated project while its file
+is unchanged. The server always creates a `WorkbenchProcessingService`, which
+takes the project's processing lock, so only one workbench can be open per
+project, and starts one background worker thread. With `--runtime-config`, that
+worker claims jobs from SQLite and launches each approved tool as a bounded
+child process; without it, no job can be queued. There is no
 separate daemon, database server, or build step: the browser assets are static
 files shipped inside the package.
 
@@ -295,12 +297,11 @@ flowchart RL
   interfaces --> workbench --> lessons --> analysis --> projects --> core
 ```
 
-The architecture rules are checked, by reading the AST, so that:
+`scripts/check_source.py`, part of `verify.sh`, reads the AST and checks that:
 
 - imports follow this direction, including the root modules (`evidence.py` may
   use `core` and `projects`; `__main__.py` only `interfaces`);
 - `core` imports no I/O module and never calls `open()`;
-- every internal import resolves to an existing module and name;
 - an underscore-prefixed module is imported only from its own package;
 - `analysis/local_tools/launcher.py` imports nothing from NoteWitness and parses
   as Python 3.9.
@@ -341,8 +342,9 @@ There are two publication paths into `project.json`:
   it and appends its records to the latest project transaction, so unrelated
   bookmarks, review decisions, and practice changes made during processing are
   preserved.
-- Resumable analysis-suite jobs publish once, after all stages complete, through
-  a compare-and-swap mutation against the snapshot they validated.
+- Resumable analysis-suite jobs publish once, after all stages complete, by an
+  append under the project lock that does nothing if the job's records are
+  already there. Changes made to the project in the meantime are kept.
 
 The workbench and the analysis suite keep separate durable schedulers:
 

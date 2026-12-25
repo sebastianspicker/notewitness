@@ -50,6 +50,28 @@ The current alpha has not demonstrated those outcomes in a user study.
 - Do not assume a score, Western notation, teacher and student roles, or one
   pedagogical tradition is present in every project.
 
+## Visual design
+
+The workbench is designed as a listening instrument, not as a document. Its
+users sit with headphones and decide, span by span, what they heard.
+
+- **Time comes first.** The waveform and the tracks share one time axis across
+  the full width, with playback directly below. The list and the decision follow.
+- **One signal color.** Marker yellow (`#FFD60A`) means "this span" in the
+  waveform, the tracks, and the text. It always sits next to black. Everything
+  else is neutral grey, black, or white; red is kept for errors and recording.
+- **Review state is a shape.** Open brackets are a suggestion, a solid block is
+  accepted evidence. Both stay readable in greyscale.
+- **One typeface.** Atkinson Hyperlegible Next, bundled, made for telling
+  similar characters apart.
+- **The mark** is a span in brackets with a notehead: something heard, marked,
+  and not yet decided. `notewitness-mark.svg` is its only source.
+- **Plain labels.** Controls say what they do; there is no decoration that
+  carries no information.
+
+Values live in
+[`assets/styles/tokens.css`](../src/notewitness/workbench/assets/styles/tokens.css).
+
 ## Accessibility
 
 The design target is WCAG 2.2 AA, but conformance has not been audited. The

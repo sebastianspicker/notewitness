@@ -5,10 +5,12 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from enum import StrEnum
 import hashlib
 from typing import Any
 
 from notewitness.core.evidence.contract import is_human_evidence_author
+from notewitness.core.evidence.decisions import ReviewDecisions, resolve_decisions
 
 
 MAX_BOOKMARK_LABEL_CHARS = 1_000
@@ -20,6 +22,13 @@ MAX_CAPTURE_DURATION_MS = 2 * 60 * 60 * 1_000
 
 class ReviewError(RuntimeError):
     """A local evidence-review operation violated the project contract."""
+
+
+class EvidenceLayer(StrEnum):
+    """Which evidence an export contains."""
+
+    ACCEPTED_ONLY = "accepted_only"
+    INCLUDE_MACHINE_SUGGESTIONS = "include_machine_suggestions"
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,37 +127,9 @@ def reviewed_record_ids(
     }
 
 
-def latest_event_ids(events: Mapping[str, Mapping[str, Any]]) -> dict[str, str]:
-    """Map each revised accepted event ID to the ID of its latest revision."""
+def review_decisions(payload: Mapping[str, Any]) -> ReviewDecisions:
+    """Resolve which decisions about events currently count in a project."""
 
-    successor: dict[str, str] = {}
-    for event_id, event in events.items():
-        body = event.get("body")
-        if (
-            event.get("layer") == "accepted_annotation"
-            and event.get("review_status") in {"human_created", "human_accepted"}
-            and isinstance(body, Mapping)
-            and isinstance(body.get("source_annotation_id"), str)
-        ):
-            successor[body["source_annotation_id"]] = str(event_id)
-    latest: dict[str, str] = {}
-    for old_id in successor:
-        current, seen = old_id, {old_id}
-        while current in successor and successor[current] not in seen:
-            current = successor[current]
-            seen.add(current)
-        latest[old_id] = current
-    return latest
-
-
-def require_evidence_not_decided(payload: Mapping[str, Any], event_id: str) -> None:
-    events = index(payload, "events")
-    if any(
-        event.get("review_status") == "human_accepted"
-        and isinstance(event.get("body"), Mapping)
-        and event["body"].get("source_suggestion_id") == event_id
-        for event in events.values()
-    ):
-        raise ReviewError("The selected evidence suggestion was already reviewed.")
-    if event_id in reviewed_record_ids(index(payload, "revisions").values(), "reject"):
-        raise ReviewError("The selected evidence suggestion was already reviewed.")
+    return resolve_decisions(
+        index(payload, "events").values(), index(payload, "revisions").values()
+    )

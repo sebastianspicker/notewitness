@@ -22,7 +22,8 @@ leaves out. The [README](../README.md) summarizes it, and
 - A session-authenticated `127.0.0.1` workbench for streaming media import,
   media range playback, durable exclusively owned local-model jobs, bounded
   cancellation and resume, crash-safe publication reconciliation, browser
-  capture, reviewer onboarding, evidence and pedagogical-relation review,
+  capture, reviewer onboarding, a waveform timeline computed in the browser,
+  evidence and pedagogical-relation review with undo,
   bookmarks, lesson and practice views, descriptive statistics, tuner, and
   metronome.
 
@@ -55,7 +56,7 @@ interfaces/CLI and bridges
 | Instrument diarization | PANNs framewise class-activity tracks | Not source separation, performer identity, or same-class instance separation |
 | Analysis hypotheses | Per-stage JSON CLI, model, parameters, and licenses | Compatible/evaluated tools and models |
 | Overlap / exact clusters | Overlap; anonymous count 1–10 | Not identity or accuracy proof |
-| Cross-modal transcript | Source-time timeline and run-aware speech/speaker links | Machine relations require human review |
+| Cross-modal transcript | Source-time timeline and run-aware speech/speaker links | Speaker links only add anonymous labels and have no review control in the workbench; a person is named by a human decision |
 | Local lesson digest | Conservative explicit-instruction rules and relation review | No narrative summary or learner-state inference |
 | Transcript export | Source-specific HTML/TXT/WebVTT with evidence-layer choice | Explicit rights/loss acknowledgement; machine text is visibly marked |
 | Symbolic music export | Source-aware CSV; named-track deterministic MIDI | Explicit rights/loss acknowledgement; MIDI is lossy |
@@ -96,8 +97,8 @@ per-call confirmation, uses `store: false`, and returns a machine suggestion. It
 never uploads media automatically.
 
 The executable Whisper export subset honors pause markers and timestamp
-visibility and interval. ASR segments and anonymous speaker turns link by
-maximum positive temporal overlap while preserving equal-overlap ties and
+visibility and interval. ASR segments link to the anonymous speaker
+whose turns together overlap them longest, while preserving equal-overlap ties and
 isolating diarization reruns. This is deterministic integration, not a
 word-speaker-error or identity-accuracy claim. Disfluency suppression and
 empirical noScribe parity remain unclaimed; unsupported behavior is rejected or

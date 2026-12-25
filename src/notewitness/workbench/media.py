@@ -7,7 +7,6 @@ import contextlib
 from dataclasses import asdict
 import hashlib
 from http import HTTPStatus
-import mimetypes
 import os
 from pathlib import Path
 import secrets
@@ -32,7 +31,7 @@ from notewitness.projects.private_fs import (
 )
 from notewitness.projects.store import ProjectStore
 
-from .protocol import RequestError, WorkbenchServerError, required_header
+from .protocol import RequestError, required_header
 from .snapshot import resolve_media_source
 
 
@@ -50,6 +49,14 @@ _IMPORT_SUFFIXES = {
     "audio/x-m4a": ".m4a", "audio/x-pn-wav": ".wav", "audio/x-wav": ".wav",
     "audio/vnd.wave": ".wav", "video/mp4": ".mp4", "video/webm": ".webm",
 }
+# Fixed, because the system's own table calls .m4a a type that browsers reject.
+_PLAYBACK_TYPES = {
+    ".aac": "audio/aac", ".aif": "audio/aiff", ".aiff": "audio/aiff",
+    ".caf": "audio/x-caf", ".flac": "audio/flac", ".m4a": "audio/mp4",
+    ".mp3": "audio/mpeg", ".mp4": "video/mp4", ".ogg": "audio/ogg",
+    ".wav": "audio/wav", ".webm": "video/webm",
+}
+_UPLOAD_SPACE_MARGIN = 32 * 1024 * 1024
 _IMPORT_NAME_SUFFIXES = frozenset(_IMPORT_SUFFIXES.values())
 
 
@@ -58,7 +65,7 @@ class WorkbenchMediaMixin:
 
     def _media(self, source_id: str, *, send_body: bool) -> None:
         _, source, relative = resolve_media_source(
-            str(self.server.project_root), source_id
+            str(self.server.project_root), source_id, snapshot=self.server.project_snapshot()
         )
         if len(relative.parts) != 2 or relative.parts[0] != "media":
             raise RequestError("Media path is not an ingested source.")
@@ -92,7 +99,7 @@ class WorkbenchMediaMixin:
                 return
             start, end, partial = selected
             length = end - start + 1
-            content_type = mimetypes.guess_type(str(source["uri"]))[0] or "application/octet-stream"
+            content_type = _PLAYBACK_TYPES.get(relative.suffix.lower(), "application/octet-stream")
             self.send_response(HTTPStatus.PARTIAL_CONTENT if partial else HTTPStatus.OK)
             self._security_headers()
             self.send_header("Accept-Ranges", "bytes")
@@ -104,18 +111,27 @@ class WorkbenchMediaMixin:
                 self.send_header("Connection", "close")
             self.end_headers()
             if send_body:
-                os.lseek(descriptor, start, os.SEEK_SET)
-                remaining = length
-                while remaining:
-                    chunk = os.read(descriptor, min(_STREAM_CHUNK_BYTES, remaining))
-                    if not chunk:
-                        raise WorkbenchServerError("Media changed during playback.")
-                    self.wfile.write(chunk)
-                    remaining -= len(chunk)
+                self._send_media_body(descriptor, start, length)
         finally:
             if descriptor is not None:
                 os.close(descriptor)
             os.close(directory_descriptor)
+
+    def _send_media_body(self, descriptor: int, start: int, length: int) -> None:
+        # The headers are out: an error can only end the connection, because an
+        # error document would land in the middle of the audio.
+        try:
+            os.lseek(descriptor, start, os.SEEK_SET)
+            while length:
+                chunk = os.read(descriptor, min(_STREAM_CHUNK_BYTES, length))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                length -= len(chunk)
+        except OSError:
+            pass
+        if length:
+            self.close_connection = True
 
     def _capture(self) -> None:
         length = self._content_length(MAX_CAPTURE_BYTES)
@@ -208,6 +224,13 @@ class WorkbenchMediaMixin:
     ) -> ImportedMedia:
         """Stream the request body into private staging, validate it, then ingest it."""
         runs = ProjectStore(self.server.project_root).ensure_private_directory("runs")
+        filesystem = os.statvfs(runs)
+        # The upload is staged first and then copied into media/.
+        if filesystem.f_bavail * filesystem.f_frsize < 2 * length + _UPLOAD_SPACE_MARGIN:
+            raise RequestError(
+                "There is not enough free disk space for this recording. "
+                f"It needs {(2 * length + _UPLOAD_SPACE_MARGIN) // 1_000_000 + 1} MB while it is saved."
+            )
         staging_name = f"{kind}-{secrets.token_hex(16)}{suffix}"
         descriptor: int | None = None
         try:
@@ -216,7 +239,9 @@ class WorkbenchMediaMixin:
                     staging_name, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600
                 )
                 try:
-                    _stream_request(self.rfile, descriptor, length)
+                    _stream_request(
+                        self.rfile, descriptor, length, self.server.stopping.is_set
+                    )
                     os.fsync(descriptor)
                     validate(descriptor)
                     imported = ingest_open_media(
@@ -277,9 +302,13 @@ def _parse_range(value: str | None, size: int) -> tuple[int, int, bool] | None:
         return None
 
 
-def _stream_request(source: BinaryIO, descriptor: int, length: int) -> None:
+def _stream_request(
+    source: BinaryIO, descriptor: int, length: int, stopping: Callable[[], bool]
+) -> None:
     remaining = length
     while remaining:
+        if stopping():
+            raise RequestError("The workbench is closing; the recording was not saved.")
         chunk = source.read(min(_STREAM_CHUNK_BYTES, remaining))
         if not chunk:
             raise RequestError("Capture ended before Content-Length.")

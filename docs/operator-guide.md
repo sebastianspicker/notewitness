@@ -84,6 +84,11 @@ downloads, or endorses a model.
 The packaged `notewitness-provider-bridge` supplies strict offline normalizers
 for Basic Pitch notes, pyannote speaker turns, and PANNs framewise speech/music
 activity and instrument activity. See [provider-bridges.md](provider-bridges.md).
+The two PANNs bridges need window, threshold, and label settings: pass them with
+`--stage-parameters FILE`, a JSON object that maps stage names to parameters, or
+set them in the workbench's [runtime configuration](#runtime-configuration), whose
+example file shows the names. `continuous_pitch` runs only when named, and no
+packaged bridge supports it.
 
 ```sh
 PYTHONPATH=src python3 -m notewitness analyze-local \
@@ -107,15 +112,18 @@ PYTHONPATH=src python3 -m notewitness analyze-local \
 Anonymous diarization labels clusters; it does not identify people. The default
 mode is `auto`; `exact` requires an explicit count from 1 to 10.
 `--detect-overlap` requests hypotheses, not proof of quality. Completed ASR and
-diarization evidence link by deterministic maximum temporal overlap, and
-equal-overlap ties stay as multiple machine-suggested relations. NoteWitness
+diarization evidence link by a fixed rule: a speech segment belongs to the
+speaker whose turns together overlap it longest, and equal overlaps stay as
+multiple machine-suggested relations. Links already stored for a diarization run
+are kept. NoteWitness
 never infers a voiceprint, a persistent identity, or teacher and student
 identity. PANNs diarization creates anonymous instrument-class activity tracks,
 not separated performers or distinct same-class instruments.
 
 Use `--one-shot` for a single pass, or the default durable jobs.
 `--enqueue-only` records a job without processing it; `--resume --job-id …`
-resumes a compatible job.
+resumes a compatible job. Resume compares the whole request, so repeat every
+flag of the first command, including each `--stage` and the diarization options.
 
 ### Job lifecycle
 
@@ -146,15 +154,20 @@ PYTHONPATH=src python3 -m notewitness analyze-local \
   /path/to/private/project SOURCE_ID_FROM_INGEST --analysis-path /absolute/path/to/analysis-suite \
   --adapter-version "ENGINE-VERSION" --adapter-license "ADAPTER-LICENSE" \
   --model-path /absolute/path/to/analysis-model --model-license "MODEL-LICENSE" \
-  --duration-us 300000000 --job-id job:lesson-001 --resume
+  --start-us 0 --duration-us 300000000 --detect-overlap --diarization-mode exact \
+  --exact-speaker-count 2 --stage activity_segmentation \
+  --stage anonymous_diarization --stage note_transcription --stage continuous_pitch \
+  --stage instrument_detection --stage instrument_diarization \
+  --job-id job:lesson-001 --resume
 ```
 
 Cancellation leaves a durable state, not a successful result. During an external
 analysis call the runner polls the durable cancellation request every 250 ms,
 terminates the complete child process group with bounded TERM/KILL cleanup,
 preserves valid checkpoints, and publishes no evidence from the cancelled stage.
-Recover an expired lease only after the prior worker has stopped, and resume
-paused work only with matching identities. A failed job is terminal: inspect its
+A run interrupted by the computer's sleep goes on by itself, as long as nobody
+recovered its lease meanwhile. Recover an expired lease only after the prior
+worker has stopped, and resume paused work only with matching identities. A failed job is terminal: inspect its
 private raw failure artifact, fix the deterministic cause, and start a new job.
 Failed ASR keeps private recovery status and artifacts, and publishes no
 evidence after a failed stage.
@@ -207,7 +220,29 @@ passes show their already-published evidence immediately and offer Resume for
 only the remaining stages. Each job attempt has a deterministic private run
 identity. If the process stops after evidence integration but before the SQLite
 step checkpoint, resume validates and reconciles that immutable publication,
-then records the checkpoint without rerunning the model.
+then records the checkpoint without rerunning the model. A failed run shows its
+reason in the tools panel and in the terminal, and offers another try only when
+that can help.
+
+Imports stop before the project file is full: the last tenth of its 8 MiB is
+kept free for review decisions. Closing the workbench stops running uploads and
+removes their temporary copies; copies left by a crash are removed at the next
+start.
+
+### Listening and deciding
+
+The timeline shows the recording's waveform, computed in the browser. WAV files
+are read in pieces and can have any length; compressed files are decoded up to
+20 minutes, and longer ones show the time scale without a waveform. Click the
+scale to move, or choose a suggestion to play and loop exactly its span.
+
+A decision about a suggestion can be taken back: `Undo` directly afterwards, or
+`Back to review` for accepted entries in the transcript. Both add a revision and
+keep the earlier decision in the record. The workbench has no list of rejected
+suggestions, so a rejection can be undone there only directly afterwards.
+Decisions about links, such as practice assignments, are final. Notes, exports, and practice tasks follow the decision that counts
+now. A browser recording stays in the tab until it is saved; if saving fails,
+save it again or download it.
 
 ### Workbench access
 
@@ -245,6 +280,12 @@ name, so the resolved approved FFmpeg executable must have the exact basename
 `ffmpeg`; this prevents an unapproved sibling from being selected through
 `PATH`.
 
+Analysis bridges may need FFmpeg too, to read compressed recordings such as
+`.webm`. Name it with the optional `ffmpeg_path` in the `analysis` section, or
+with `--ffmpeg-path` for `analyze-local`. Its directory joins the search path of
+the analysis program, so other programs in that directory become reachable for
+it. The same rules for name and identity apply.
+
 Runtime configuration version 2 assigns one executable, model artifact, version,
 license, timeout, and bounded parameter object to each analysis stage. That lets
 pyannote, Basic Pitch, and PANNs run in isolated operator-managed environments
@@ -270,18 +311,20 @@ including newly captured media that has no annotations yet.
 
 ### Transcript export
 
-The `Transcript export` panel writes one selected recording as private HTML,
+`Export transcript` writes one selected recording as private HTML,
 TXT, or WebVTT. Accepted evidence is the default; including unreviewed machine
 suggestions is an explicit choice, and every such line is visibly prefixed.
-Project-local speaker labels are retained. The preflight requires rights
+Speakers appear by role or as anonymous speakers. The preflight requires rights
 authorization and acknowledgement that evidence-graph metadata is lost; WebVTT
 also reports its pause and inline-timestamp projection losses. Existing files
 are never overwritten.
 
 ### Music export
 
-The `Music transcript` panel creates new, owner-private CSV or MIDI exports only
-after explicit rights authorization and acknowledgement of projection losses.
+`Export notes` creates new, owner-private CSV or MIDI exports only after explicit
+rights authorization and acknowledgement of projection losses. Accepted notes are
+the default. Unreviewed notes are an explicit choice (`--include-suggestions` on
+the command line) and get MIDI tracks of their own, marked `(unreviewed)`.
 CSV retains source spans, review state, track IDs, frequency, amplitude,
 velocity, and pitch-bend metadata when available, and refuses textual fields
 that spreadsheet software could interpret as formulas. MIDI retains separate named

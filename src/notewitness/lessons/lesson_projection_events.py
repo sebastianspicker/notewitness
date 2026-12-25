@@ -7,6 +7,10 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from notewitness.core.evidence.decisions import ReviewDecisions
+from notewitness.core.evidence.decisions import (
+    is_accepted_annotation as is_accepted_record,
+)
 from notewitness.core.lesson.model import (
     ActivityKind,
     ActivitySegment,
@@ -17,7 +21,6 @@ from notewitness.core.lesson.model import (
     TranscriptTurn,
 )
 from notewitness.core.time import EvidenceAnchor, MediaSpan
-from notewitness.lessons.review_rules import reviewed_record_ids
 
 
 _ACTIVITY_KINDS = {
@@ -54,7 +57,7 @@ def project_events(
     targets: Mapping[str, Mapping[str, Any]],
     actors: Mapping[str, Mapping[str, Any]],
     *,
-    revisions: Iterable[Mapping[str, Any]] = (),
+    decisions: ReviewDecisions,
     speaker_roles_by_event: Mapping[str, str] | None = None,
 ) -> EventProjection:
     projected_speaker_roles = speaker_roles_by_event or {}
@@ -66,21 +69,6 @@ def project_events(
         events.values(),
         key=lambda event: event_sort_key(str(event["id"]), anchors_by_event),
     )
-    accepted_suggestion_ids = {
-        str(body["source_suggestion_id"])
-        for event in events.values()
-        if is_accepted_record(event)
-        and isinstance((body := event.get("body")), Mapping)
-        and isinstance(body.get("source_suggestion_id"), str)
-    }
-    rejected_suggestion_ids = reviewed_record_ids(revisions, "reject")
-    superseded_annotation_ids = {
-        str(body["source_annotation_id"])
-        for event in events.values()
-        if is_accepted_record(event)
-        and isinstance((body := event.get("body")), Mapping)
-        and isinstance(body.get("source_annotation_id"), str)
-    }
 
     activity: list[ActivitySegment] = []
     transcript: list[TranscriptTurn] = []
@@ -89,7 +77,7 @@ def project_events(
     bookmarks: list[PlaybackBookmark] = []
     for event in ordered_events:
         event_id = str(event["id"])
-        if event_id in superseded_annotation_ids:
+        if not decisions.is_current(event_id):
             continue
         anchors = anchors_by_event[event_id]
         if not anchors:
@@ -107,6 +95,9 @@ def project_events(
             else "unknown"
         )
         body_value = body.get("value") if isinstance(body, Mapping) else None
+        suggestion_id = (
+            body.get("source_suggestion_id") if isinstance(body, Mapping) else None
+        )
         label = event_display_text(event_type, body)
         if event_type == "local:bookmark":
             if is_accepted_record(event):
@@ -139,14 +130,13 @@ def project_events(
             body_value=body_value,
             alternatives=tuple(event.get("alternatives", [])),
             anchors=anchors,
+            source_suggestion_id=(
+                suggestion_id if isinstance(suggestion_id, str) else None
+            ),
             **provenance,
         )
         if not is_accepted_record(event):
-            if (
-                event.get("review_status") == "machine_suggested"
-                and event_id not in accepted_suggestion_ids
-                and event_id not in rejected_suggestion_ids
-            ):
+            if event.get("review_status") == "machine_suggested":
                 transcript_suggestions.append(full_entry)
             continue
         if event_type in _ACTIVITY_KINDS:
@@ -172,16 +162,6 @@ def project_events(
                     **provenance,
                 )
             )
-        bookmarks.extend(
-            PlaybackBookmark(
-                bookmark_id=f"bookmark:{event_id}:{anchor.target_id}",
-                event_id=event_id,
-                label=label,
-                activity_kind=kind,
-                anchor=anchor,
-            )
-            for anchor in anchors
-        )
 
     extents = timeline_extents(
         anchor_from_target(target) for target in targets.values()
@@ -278,13 +258,6 @@ _EVENT_DISPLAY_RENDERERS = {
     "local:diarization": _diarization_display_text,
     "local:score_alignment": _score_alignment_display_text,
 }
-
-
-def is_accepted_record(record: Mapping[str, Any]) -> bool:
-    return bool(
-        record.get("layer") == "accepted_annotation"
-        and record.get("review_status") in {"human_created", "human_accepted"}
-    )
 
 
 def activity_statistics(

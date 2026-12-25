@@ -5,10 +5,16 @@ from __future__ import annotations
 from collections.abc import Callable
 import copy
 from dataclasses import asdict, dataclass
+import os
 from pathlib import Path
+import shlex
 from typing import Any
 from uuid import uuid4
 
+from notewitness.analysis.local_tools.contracts import (
+    LocalToolFailure,
+    LocalToolTimeout,
+)
 from notewitness.analysis.media_probe import FFprobeMediaProbe
 from notewitness.analysis.runs.integration import (
     capture_source_identity,
@@ -41,6 +47,7 @@ from notewitness.analysis.transcription.evidence import (
 )
 from notewitness.analysis.transcription.whisper_cli import (
     WhisperCLIAdapter,
+    WhisperCLIError,
     WhisperCLIResult,
     WhisperCLISettings,
 )
@@ -73,11 +80,25 @@ from notewitness.projects.artifacts import (
     publish_new_private_text,
     write_new_private_json,
 )
-from notewitness.projects.store import ProjectStore
+from notewitness.projects.store import ProjectStore, ProjectStoreError
+
+
+_MAX_REASON_CHARS = 500
+_REPORTED_ERRORS = (
+    LocalToolFailure,
+    LocalToolTimeout,
+    ProjectStoreError,
+    TranscriptEvidenceError,
+    WhisperCLIError,
+)
 
 
 class LocalTranscriptionRuntimeError(RuntimeError):
-    pass
+    """``retryable`` is false when running the same request again cannot help."""
+
+    def __init__(self, message: str, *, retryable: bool = True) -> None:
+        super().__init__(message)
+        self.retryable = retryable
 
 
 _SOURCE_MEDIA = SourceMediaPolicy(
@@ -205,6 +226,8 @@ class LocalTranscriptionRuntime:
 
         started_at = now()
         manifest_written = False
+        sealed = False
+        normalized_path: Path | None = None
         export_path: Path | None = None
         try:
             raw_artifact_id = f"artifact:raw-{run_token}"
@@ -225,8 +248,9 @@ class LocalTranscriptionRuntime:
                 **cancellation_options,
             )
             require_source_checksum(media_path, str(source["sha256"]), _SOURCE_MEDIA)
-            normalized_path = run_directory / "transcript.normalized.json"
-            write_new_private_json(normalized_path, asdict(asr_result.document))
+            document_path = run_directory / "transcript.normalized.json"
+            write_new_private_json(document_path, asdict(asr_result.document))
+            normalized_path = document_path
             normalized_identity = LocalArtifactIdentity(
                 *file_identity(normalized_path, _ARTIFACT_IDENTITY)
             )
@@ -238,11 +262,14 @@ class LocalTranscriptionRuntime:
             )
             canonical_path = run_directory / "transcript.evidence.json"
             write_new_private_json(canonical_path, asdict(canonical))
+            transcript_end_us = max(
+                (segment.end_us for segment in asr_result.document.segments), default=0
+            )
             manifest = _completed_manifest(
                 asr_result,
                 config=self._asr.settings,
                 source_sha256=str(source["sha256"]),
-                duration_us=media.duration_us,
+                duration_us=max(media.duration_us, transcript_end_us),
                 export_format=request.export_format or TranscriptExportFormat.HTML,
                 disfluency_policy=request.disfluency_policy,
                 pause_threshold_ms=request.pause_threshold_ms,
@@ -252,7 +279,16 @@ class LocalTranscriptionRuntime:
                 finished_at=now(),
             )
             manifest_path = run_directory / "manifest.completed.json"
-            write_new_private_json(manifest_path, manifest.as_dict())
+            manifest_record = manifest.as_dict()
+            if transcript_end_us > media.duration_us:
+                manifest_record["diagnostics"] = [
+                    {
+                        "code": "probed_duration_too_short",
+                        "probed_duration_us": media.duration_us,
+                        "transcript_end_us": transcript_end_us,
+                    }
+                ]
+            write_new_private_json(manifest_path, manifest_record)
             manifest_written = True
 
             if len(asr_result.document.segments) > MAX_GRAPH_TRANSCRIPT_SEGMENTS:
@@ -302,6 +338,7 @@ class LocalTranscriptionRuntime:
                 ),
             )
             write_completed_publication(run_directory, publication)
+            sealed = True
 
             export_path = _publish_export(
                 store=store,
@@ -336,14 +373,18 @@ class LocalTranscriptionRuntime:
                 language=asr_result.document.language,
             )
         except Exception as exc:
-            if (
+            over_bound = (
                 manifest_written
                 and isinstance(exc, TranscriptEvidenceError)
                 and len(asr_result.document.segments) > MAX_GRAPH_TRANSCRIPT_SEGMENTS
-            ):
+            )
+            if manifest_written:
                 _write_integration_failure_status(
                     run_directory, run_id, request.source_id, exc
                 )
+            else:
+                _write_failure_status(run_directory, run_id, request.source_id, exc)
+            if over_bound:
                 message = (
                     "Local transcription completed and is kept as a private "
                     f"artifact at {normalized_path}. It has "
@@ -352,21 +393,46 @@ class LocalTranscriptionRuntime:
                     "was not added to the project."
                     + (f" The requested export is at {export_path}." if export_path else "")
                 )
-            elif manifest_written:
-                _write_integration_failure_status(
-                    run_directory, run_id, request.source_id, exc
-                )
+            elif sealed:
                 message = (
-                    "Local transcription completed, but project integration failed; "
-                    "private artifacts remain available for recovery."
+                    "Local transcription completed, but project integration failed. "
+                    "After fixing the cause, run `notewitness integrate-run "
+                    f"{shlex.quote(str(store.root))} {run_id}`."
+                )
+            elif normalized_path is not None:
+                message = (
+                    "Local transcription was not added to the project. The private "
+                    f"transcript is at {normalized_path}."
                 )
             else:
-                _write_failure_status(run_directory, run_id, request.source_id, exc)
                 message = (
                     "Local transcription failed; partial artifacts remain in the "
                     "private run."
                 )
-            raise LocalTranscriptionRuntimeError(message) from exc
+            reason = _failure_reason(exc)
+            if reason:
+                message = f"{message} Cause: {reason}"
+            raise LocalTranscriptionRuntimeError(
+                message, retryable=not over_bound
+            ) from exc
+
+
+def _failure_reason(error: Exception) -> str | None:
+    """The runtime's own explanation, cut before anything that looks like a path."""
+    if not isinstance(error, _REPORTED_ERRORS):
+        return None
+    text = str(error)
+    if os.sep in text:
+        text = text.partition(os.sep)[0].rstrip(" :'\"(")
+    return text[:_MAX_REASON_CHARS]
+
+
+def _failure_record(error: Exception) -> dict[str, str]:
+    reason = _failure_reason(error)
+    record = {"failure_code": failure_code(error)}
+    if reason:
+        record["failure_reason"] = reason
+    return record
 
 
 def _publish_export(
@@ -558,7 +624,7 @@ def _write_failure_status(
             "run_id": run_id,
             "source_id": source_id,
             "state": "failed",
-            "failure_code": failure_code(error),
+            **_failure_record(error),
         },
     )
 
@@ -573,7 +639,7 @@ def _write_integration_failure_status(
             "run_id": run_id,
             "source_id": source_id,
             "state": "integration_failed",
-            "failure_code": failure_code(error),
+            **_failure_record(error),
             "transcription_state": "completed",
         },
     )

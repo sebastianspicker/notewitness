@@ -9,7 +9,10 @@ const contextTemplates = new Map([...document.querySelectorAll("template[data-de
   .map((template) => [template.dataset.demoContext, template]));
 const reviewContextTemplates = new Map([...document.querySelectorAll("template[data-demo-review-context]")]
   .map((template) => [template.dataset.demoReviewContext, template]));
-const supportedActions = new Set(["toggle-theme", "play", "seek-back", "seek-forward"]);
+const supportedActions = new Set([
+  "toggle-theme", "play", "seek-back", "seek-forward", "toggle-loop",
+  "zoom-in", "zoom-out", "zoom-fit", "zoom-span",
+]);
 const initialCards = [...app.querySelectorAll("[data-review-card]")];
 const initialTranscriptCount = Number(app.querySelector("#tab-transcript .n")?.textContent) || 0;
 const state = {
@@ -19,6 +22,10 @@ const state = {
   currentSeconds: 5,
   filter: "",
   isPlaying: false,
+  loop: false,
+  span: null,
+  stopAt: null,
+  zoom: 1,
   queue: initialCards.map((card) => card.dataset.reviewCard),
   reviewKind: "all",
 };
@@ -48,6 +55,9 @@ function showNotice(message, kind = "info") {
 
 function disableUnavailableControls(root = app) {
   root.querySelectorAll("[data-import-file]").forEach((control) => { control.disabled = true; });
+  root.querySelectorAll("[data-edit], [data-withdraw], [data-practice], [data-author], [data-tempo], [data-run-kind], [data-accept-relation], [data-reject-relation]").forEach((control) => {
+    control.disabled = true;
+  });
   root.querySelectorAll("[data-action]").forEach((control) => {
     if (!supportedActions.has(control.dataset.action)) control.disabled = true;
   });
@@ -71,10 +81,10 @@ function appendDecisionSummary(panel) {
   section.className = "demo-decision-summary";
   section.dataset.demoDecisionSummary = "";
   const title = document.createElement("h3");
-  title.textContent = "Browser-session decisions";
+  title.textContent = "Your decisions";
   const detail = document.createElement("p");
   detail.className = "supporting";
-  detail.textContent = "These mock outcomes are included in this view until reload.";
+  detail.textContent = "Kept in this tab until you reload.";
   const list = document.createElement("ol");
   state.audit.forEach((entry) => {
     const item = document.createElement("li");
@@ -90,17 +100,16 @@ function appendAudit() {
   const inspector = app.querySelector("[data-context-inspector]");
   if (!inspector) return;
   inspector.querySelector("[data-demo-audit]")?.remove();
+  if (!state.audit.length) return;
   const section = document.createElement("section");
   section.className = "rail-section demo-audit";
   section.dataset.demoAudit = "";
   const title = document.createElement("p");
   title.className = "side-label";
-  title.textContent = "Browser-session decision log";
+  title.textContent = "Your decisions";
   const detail = document.createElement("p");
   detail.className = "supporting";
-  detail.textContent = state.audit.length
-    ? "Decisions stay in this in-memory log until the page reloads."
-    : "No mock decisions recorded in this browser session.";
+  detail.textContent = "Kept in this tab until you reload.";
   section.append(title, detail);
   if (state.audit.length) {
     const list = document.createElement("ol");
@@ -120,13 +129,43 @@ function selectReview(id, focus = false) {
   app.querySelectorAll("[data-select-review]").forEach((card) => {
     const selected = card.dataset.selectReview === id;
     card.classList.toggle("is-selected", selected);
-    card.setAttribute("aria-current", String(selected));
+    card.querySelector("[data-claim-text]")?.classList.toggle("marked", selected);
+    card.querySelector(".claim")?.setAttribute("aria-current", String(selected));
+    card.querySelectorAll("button").forEach((button) => { button.tabIndex = selected ? 0 : -1; });
   });
+  app.querySelectorAll("[data-review]").forEach((item) => item.classList.toggle("is-marked", item.dataset.review === id));
   const inspector = app.querySelector("[data-context-inspector]");
   inspector?.replaceChildren(cloneTemplate(reviewContextTemplates.get(id)));
   appendAudit();
   disableUnavailableControls(inspector);
-  if (focus) app.querySelector(`[data-review-card="${CSS.escape(id)}"]`)?.focus();
+  const play = inspector?.querySelector("[data-play-span]");
+  markSpan(play ? { start: Number(play.dataset.start), end: Number(play.dataset.end) } : null);
+  syncLoop();
+  if (focus) app.querySelector(`[data-review-card="${CSS.escape(id)}"] .claim`)?.focus();
+}
+
+function markSpan(span) {
+  state.span = span;
+  const band = app.querySelector("[data-marker-band]");
+  if (!band) return;
+  band.hidden = !span;
+  if (!span) return;
+  band.style.left = `${span.start / durationSeconds * 100}%`;
+  band.style.width = `${(span.end - span.start) / durationSeconds * 100}%`;
+}
+
+function syncLoop() {
+  app.querySelector('[data-action="toggle-loop"]')?.setAttribute("aria-pressed", String(state.loop));
+}
+
+function setZoom(zoom, center = state.currentSeconds) {
+  state.zoom = Math.max(1, Math.min(8, zoom));
+  const scroller = app.querySelector("[data-timeline-scroll]");
+  if (!scroller) return;
+  scroller.style.setProperty("--zoom", String(state.zoom));
+  const track = app.querySelector("[data-tick-scale]");
+  const visible = scroller.clientWidth - track.offsetLeft;
+  scroller.scrollLeft = center / durationSeconds * track.clientWidth - visible / 2;
 }
 
 function showEmptyQueue() {
@@ -134,6 +173,7 @@ function showEmptyQueue() {
   panel?.replaceChildren(cloneTemplate(emptyReviewTemplate));
   const inspector = app.querySelector("[data-context-inspector]");
   inspector?.replaceChildren(cloneTemplate(reviewContextTemplates.get("empty")));
+  markSpan(null);
   updateQueueCounts();
   appendAudit();
   disableUnavailableControls(panel);
@@ -169,6 +209,8 @@ function selectPanel(name, focus = false) {
     const inspector = app.querySelector("[data-context-inspector]");
     panel?.replaceChildren(cloneTemplate(panelTemplates.get(name)));
     inspector?.replaceChildren(cloneTemplate(contextTemplates.get(name)));
+    markSpan(null);
+    app.querySelectorAll(".lane-item.is-marked").forEach((item) => item.classList.remove("is-marked"));
     appendDecisionSummary(panel);
     disableUnavailableControls(panel);
     disableUnavailableControls(inspector);
@@ -189,7 +231,7 @@ function filterCurrentPanel() {
   rows.forEach((row) => {
     const kind = row.querySelector(".kind-label")?.textContent.trim().toLowerCase() || "";
     const matchesText = !state.filter || row.textContent.toLowerCase().includes(state.filter);
-    const matchesKind = state.reviewKind === "all" || kind === state.reviewKind;
+    const matchesKind = state.reviewKind === "all" || kind.replaceAll(" ", "_") === state.reviewKind;
     const matches = matchesText && matchesKind;
     row.classList.toggle("demo-hidden", !matches);
     if (matches) visible += 1;
@@ -198,8 +240,8 @@ function filterCurrentPanel() {
   if (!visible && rows.length) {
     empty ||= document.createElement("p");
     empty.dataset.demoFilterEmpty = "";
-    empty.className = "supporting";
-    empty.textContent = "No mock records match this filter.";
+    empty.className = "empty-state";
+    empty.textContent = "Nothing matches. Clear the search or choose all kinds.";
     panel.querySelector(".review-list, .transcript-list")?.after(empty);
   } else empty?.remove();
 }
@@ -213,28 +255,42 @@ function formatTime(seconds) {
 
 function selectTime(seconds) {
   state.currentSeconds = Math.max(0, Math.min(durationSeconds, Number(seconds) || 0));
-  app.querySelectorAll("[data-clock], [data-clock-physical]").forEach((clock) => {
+  app.querySelectorAll("[data-clock]").forEach((clock) => {
     clock.textContent = formatTime(state.currentSeconds);
   });
   const bar = Math.min(21, 18 + Math.floor(state.currentSeconds / 7.5));
   app.querySelectorAll("[data-clock-musical]").forEach((clock) => {
-    clock.textContent = `bars 18–21 · bar ${bar}`;
+    clock.textContent = `bar ${bar}`;
   });
   app.querySelectorAll("[data-playhead]").forEach((playhead) => {
     playhead.style.left = `${state.currentSeconds / durationSeconds * 100}%`;
   });
 }
 
+function playSpan(start, end) {
+  selectTime(start);
+  if (!state.isPlaying) togglePlayback();
+  state.stopAt = { start, end };
+}
+
 function togglePlayback() {
   state.isPlaying = !state.isPlaying;
+  state.stopAt = null;
   app.querySelectorAll("[data-play-icon]").forEach((label) => {
     label.textContent = state.isPlaying ? "Pause" : "Play";
+    label.closest("button")?.setAttribute("aria-label", state.isPlaying ? "Pause recording" : "Play recording");
   });
 }
 
 function tickClock() {
   if (!state.isPlaying) return;
-  const next = state.currentSeconds + 0.25;
+  const next = state.currentSeconds + 0.1;
+  if (state.stopAt && next >= state.stopAt.end) {
+    if (state.loop) { selectTime(state.stopAt.start); return; }
+    selectTime(state.stopAt.end);
+    togglePlayback();
+    return;
+  }
   if (next >= durationSeconds) {
     selectTime(durationSeconds);
     togglePlayback();
@@ -253,10 +309,10 @@ function openRevision(id) {
   form.method = "dialog";
   form.dataset.demoRevisionForm = id;
   const heading = document.createElement("h2");
-  heading.textContent = "Revise mock record";
+  heading.textContent = "Revise suggestion";
   const hint = document.createElement("p");
   hint.className = "supporting";
-  hint.textContent = "This revision and its decision remain only in the current browser session.";
+  hint.textContent = "In this demo the change is lost when you reload.";
   const field = document.createElement("textarea");
   field.name = "text";
   field.required = true;
@@ -265,12 +321,13 @@ function openRevision(id) {
   actions.className = "dialog-actions";
   const cancel = document.createElement("button");
   cancel.type = "button";
+  cancel.className = "secondary-button";
   cancel.dataset.demoCloseRevision = "";
   cancel.textContent = "Cancel";
   const save = document.createElement("button");
   save.type = "submit";
   save.className = "primary-button";
-  save.textContent = "Revise and advance";
+  save.textContent = "Accept revision";
   actions.append(cancel, save);
   form.append(heading, hint, field, actions);
   dialog.append(form);
@@ -287,17 +344,24 @@ function applyMockDecision(id, action, revisedText = "") {
   const text = revisedText || original;
   state.audit.push({ number: state.audit.length + 1, action, text });
   state.queue.splice(position, 1);
+  const block = app.querySelector(`[data-review="${CSS.escape(id)}"]`);
+  if (action === "Rejected") block?.remove();
+  else if (block) {
+    block.dataset.status = "human_accepted";
+    block.removeAttribute("data-review");
+    block.classList.remove("is-marked");
+  }
   card?.remove();
   state.activeId = state.queue[position] || state.queue[position - 1] || "";
   if (!state.queue.length) {
     showEmptyQueue();
-    showNotice(`${action} recorded. The mock queue is empty.`, "success");
+    showNotice(`${action}. Nothing left to review.`, "success");
     return;
   }
   updateQueueCounts();
   selectReview(state.activeId, true);
   filterCurrentPanel();
-  showNotice(`${action} recorded. The next mock record is selected.`, "success");
+  showNotice(`${action}. Next suggestion selected.`, "success");
 }
 
 app.addEventListener("click", (event) => {
@@ -315,6 +379,26 @@ app.addEventListener("click", (event) => {
   const tab = event.target.closest("[data-tab]");
   if (tab) {
     selectPanel(tab.dataset.tab, tab.getAttribute("role") === "tab");
+    return;
+  }
+  const span = event.target.closest("[data-play-span]");
+  if (span) {
+    const card = span.closest("[data-select-review]");
+    if (card) selectReview(card.dataset.selectReview);
+    playSpan(Number(span.dataset.start), Number(span.dataset.end));
+    return;
+  }
+  const scrub = event.target.closest("[data-scrub]");
+  if (scrub) {
+    const box = scrub.getBoundingClientRect();
+    selectTime((event.clientX - box.left) / box.width * durationSeconds);
+    return;
+  }
+  const suggestion = event.target.closest("[data-review]");
+  if (suggestion && state.queue.includes(suggestion.dataset.review)) {
+    if (state.activePanel !== "review") selectPanel("review");
+    selectReview(suggestion.dataset.review);
+    playSpan(Number(suggestion.dataset.start), Number(suggestion.dataset.end));
     return;
   }
   const seek = event.target.closest("[data-seek]");
@@ -348,6 +432,12 @@ app.addEventListener("click", (event) => {
     const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
     document.documentElement.dataset.theme = next;
     action.setAttribute("aria-pressed", String(next === "dark"));
+  } else if (action.dataset.action === "toggle-loop") { state.loop = !state.loop; syncLoop(); }
+  else if (action.dataset.action === "zoom-in") setZoom(state.zoom * 2);
+  else if (action.dataset.action === "zoom-out") setZoom(state.zoom / 2);
+  else if (action.dataset.action === "zoom-fit") setZoom(1);
+  else if (action.dataset.action === "zoom-span" && state.span) {
+    setZoom(durationSeconds / (state.span.end - state.span.start) / 2, (state.span.start + state.span.end) / 2);
   } else if (action.dataset.action === "play") togglePlayback();
   else if (action.dataset.action === "seek-back") selectTime(state.currentSeconds - 5);
   else if (action.dataset.action === "seek-forward") selectTime(state.currentSeconds + 5);
@@ -383,7 +473,7 @@ app.addEventListener("change", (event) => {
   }
 });
 
-app.addEventListener("keydown", (event) => {
+document.addEventListener("keydown", (event) => {
   const tab = event.target.closest('[role="tab"]');
   if (tab && ["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) {
     event.preventDefault();
@@ -400,18 +490,25 @@ app.addEventListener("keydown", (event) => {
     return;
   }
   if (event.metaKey || event.ctrlKey || event.altKey
-    || event.target.matches("input, textarea, select, button, [contenteditable=true]")) return;
+    || event.target.closest("dialog") || event.target.matches("input, textarea, select, [contenteditable=true]")
+    || (event.target.matches("button:not([data-claim]), summary") && [" ", "Enter"].includes(event.key))) return;
   const key = event.key.toLocaleLowerCase();
-  if (state.activePanel === "review" && state.queue.length) {
+  const visible = state.queue.filter((id) => {
+    return !app.querySelector(`[data-review-card="${CSS.escape(id)}"]`)?.classList.contains("demo-hidden");
+  });
+  if (state.activePanel === "review" && visible.length) {
     if (["arrowdown", "j", "arrowup", "k"].includes(key)) {
       event.preventDefault();
-      const current = Math.max(0, state.queue.indexOf(state.activeId));
+      const current = visible.indexOf(state.activeId);
       const offset = key === "arrowdown" || key === "j" ? 1 : -1;
-      selectReview(state.queue[(current + offset + state.queue.length) % state.queue.length], true);
+      selectReview(visible[(Math.max(current, offset > 0 ? -1 : 0) + offset + visible.length) % visible.length], true);
       return;
     }
+    if (!visible.includes(state.activeId)) return;
     if (key === "a") { event.preventDefault(); applyMockDecision(state.activeId, "Accepted"); return; }
     if (key === "x") { event.preventDefault(); applyMockDecision(state.activeId, "Rejected"); return; }
+    if (key === "s" && state.span) { event.preventDefault(); playSpan(state.span.start, state.span.end); return; }
+    if (key === "l") { event.preventDefault(); state.loop = !state.loop; syncLoop(); return; }
     if (key === "r") { event.preventDefault(); openRevision(state.activeId); return; }
   }
   if (event.key === " ") {
@@ -422,22 +519,7 @@ app.addEventListener("keydown", (event) => {
 
 disableUnavailableControls();
 const sessionNote = document.querySelector(".demo-session-note");
-if (sessionNote) {
-  const mobileNote = sessionNote.cloneNode(true);
-  mobileNote.classList.add("demo-session-note-mobile");
-  mobileNote.querySelector("strong").textContent = "Mock data";
-  mobileNote.querySelector("span").textContent = "resets on reload";
-  app.querySelector(".app-header")?.append(mobileNote);
-  const source = app.querySelector(".source-section");
-  source?.append(sessionNote);
-  if (source) {
-    const tourLink = document.createElement("a");
-    tourLink.className = "demo-tour-link";
-    tourLink.href = "./tour.html";
-    tourLink.textContent = "Screenshot tour";
-    source.append(tourLink);
-  }
-}
+if (sessionNote) app.querySelector(".project-heading")?.append(sessionNote);
 selectReview(state.activeId);
 selectTime(state.currentSeconds);
-window.setInterval(tickClock, 250);
+window.setInterval(tickClock, 100);

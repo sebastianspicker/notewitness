@@ -6,7 +6,6 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 import json
 import math
-import os
 import sys
 from typing import Any
 
@@ -21,6 +20,8 @@ try:
         main_request,
         media_path,
         model_path,
+        provider_error,
+        provider_output_suppressed,
         response,
     )
 except ImportError:  # direct execution before package installation
@@ -33,6 +34,8 @@ except ImportError:  # direct execution before package installation
         main_request,
         media_path,
         model_path,
+        provider_error,
+        provider_output_suppressed,
         response,
     )
 
@@ -98,7 +101,7 @@ def sound_event_frame_chunks(
 ) -> Iterator[tuple[list[str], Iterator[tuple[int, int, list[Any]]]]]:
     """Yield bounded PANNs frame chunks for one already-validated source span."""
     try:
-        with _suppress_provider_output():
+        with provider_output_suppressed():
             import librosa
             from panns_inference import SoundEventDetection, labels
             import soundfile
@@ -155,58 +158,7 @@ def sound_event_frame_chunks(
     except BridgeError:
         raise
     except Exception as exc:
-        raise BridgeError("local PANNs checkpoint could not run") from exc
-
-
-@contextmanager
-def _suppress_provider_output() -> Iterator[None]:
-    """Keep third-party diagnostics outside the one-document stdout protocol."""
-
-    saved: list[tuple[int, int]] = []
-    sink: int | None = None
-    try:
-        sys.stdout.flush()
-        sys.stderr.flush()
-        for descriptor in (1, 2):
-            saved.append((descriptor, os.dup(descriptor)))
-        sink = os.open(os.devnull, os.O_WRONLY)
-        for descriptor, _saved_descriptor in saved:
-            os.dup2(sink, descriptor)
-    except OSError as exc:
-        _restore_provider_descriptors(saved, suppress_errors=True)
-        _close_provider_descriptors(saved, sink)
-        raise BridgeError("local PANNs output isolation is unavailable") from exc
-    try:
-        yield
-    finally:
-        try:
-            sys.stdout.flush()
-            sys.stderr.flush()
-        finally:
-            try:
-                _restore_provider_descriptors(saved)
-            finally:
-                _close_provider_descriptors(saved, sink)
-
-
-def _restore_provider_descriptors(
-    saved: list[tuple[int, int]], *, suppress_errors: bool = False
-) -> None:
-    for descriptor, saved_descriptor in saved:
-        try:
-            os.dup2(saved_descriptor, descriptor)
-        except OSError:
-            if not suppress_errors:
-                raise
-
-
-def _close_provider_descriptors(
-    saved: list[tuple[int, int]], sink: int | None
-) -> None:
-    for _descriptor, saved_descriptor in saved:
-        os.close(saved_descriptor)
-    if sink is not None:
-        os.close(sink)
+        raise provider_error("local PANNs checkpoint could not run", exc) from exc
 
 
 def _require_panns_timing(window_us: int, hop_us: int) -> None:
@@ -350,7 +302,7 @@ def _instrument_hypotheses(
     ordered = sorted(merged, key=lambda item: (item[1], item[0]))
     for index, (label, start, end, score, _label_index) in enumerate(ordered):
         item = {
-            "hypothesis_id": f"panns:instrument:{index:06d}",
+            "hypothesis_id": f"panns:{request['stage']}:{index:06d}",
             "span": bounded_span(request, start, end),
             "state": "ready",
             "confidence": score,

@@ -8,22 +8,26 @@ import sys
 try:
     from ._protocol import (
         BridgeError,
-        bounded_span,
+        SpanLimiter,
         fail,
         main_request,
         media_path,
         model_path,
+        provider_error,
+        provider_output_suppressed,
         response,
         seconds_to_us,
     )
 except ImportError:  # direct execution before package installation
     from _protocol import (
         BridgeError,
-        bounded_span,
+        SpanLimiter,
         fail,
         main_request,
         media_path,
         model_path,
+        provider_error,
+        provider_output_suppressed,
         response,
         seconds_to_us,
     )
@@ -35,8 +39,10 @@ def run(argv: list[str]) -> None:
     if mode == "off":
         response([], ["diarization disabled by request"])
         return
-    raw = _raw_diarization(request, mode, count)
-    response(_hypotheses(request, raw))
+    with provider_output_suppressed():
+        raw = _raw_diarization(request, mode, count)
+    limiter = SpanLimiter(request)
+    response(_hypotheses(limiter, raw), limiter.diagnostics())
 
 
 def _diarization_settings(parameters: object) -> tuple[str, int | None]:
@@ -67,12 +73,14 @@ def _raw_diarization(request: dict[str, object], mode: str, count: int | None) -
         from pyannote.audio import Pipeline
     except ImportError as exc:
         raise BridgeError("pyannote.audio is not installed in this local runtime") from exc
+    except Exception as exc:
+        raise provider_error("local pyannote pipeline could not run", exc) from exc
     try:
         pipeline = Pipeline.from_pretrained(model_path(request))
         result = (pipeline(media_path(request), num_speakers=count)
                   if mode == "exact" else pipeline(media_path(request)))
     except Exception as exc:
-        raise BridgeError("local pyannote pipeline could not run") from exc
+        raise provider_error("local pyannote pipeline could not run", exc) from exc
     return _annotation_turns(result)
 
 
@@ -94,15 +102,17 @@ def _annotation_turns(result: object) -> list[tuple[int, int, str]]:
     return raw
 
 
-def _hypotheses(request: dict[str, object], raw: list[tuple[int, int, str]]) -> list[dict[str, object]]:
-    labels = {label for _start, _end, label in raw}
-    ordered = sorted(labels, key=lambda label: (min(start for start, _end, item in raw if item == label), label))
+def _hypotheses(limiter: SpanLimiter, raw: list[tuple[int, int, str]]) -> list[dict[str, object]]:
+    # Only turns that survive the cut take part in naming the speakers.
+    turns = [(span, label) for start, end, label in raw if (span := limiter.fit(start, end)) is not None]
+    labels = {label for _span, label in turns}
+    ordered = sorted(labels, key=lambda label: (min(span["start_us"] for span, item in turns if item == label), label))
     mapping = {label: f"speaker-{index + 1:02d}" for index, label in enumerate(ordered)}
     return [
         {"hypothesis_id": f"pyannote:segment:{index:06d}",
-         "span": bounded_span(request, start, end), "state": "ready", "confidence": None,
+         "span": span, "state": "ready", "confidence": None,
          "anonymous_cluster_id": mapping[label]}
-        for index, (start, end, label) in enumerate(raw)
+        for index, (span, label) in enumerate(turns)
     ]
 
 

@@ -15,9 +15,10 @@ import sys
 try:
     from ._protocol import (
         BridgeError,
-        bounded_span,
+        SpanLimiter,
         confidence,
         fail,
+        integer,
         main_request,
         model_path,
         response,
@@ -26,9 +27,10 @@ try:
 except ImportError:  # direct execution before package installation
     from _protocol import (
         BridgeError,
-        bounded_span,
+        SpanLimiter,
         confidence,
         fail,
+        integer,
         main_request,
         model_path,
         response,
@@ -41,14 +43,15 @@ def run(argv: list[str]) -> None:
     if request["parameters"]:
         raise BridgeError("MT3 decoded-event bridge accepts no stage parameters")
     events = _decoded_events(request)
-    hypotheses = _hypotheses(request, events)
-    response(hypotheses)
+    limiter = SpanLimiter(request)
+    hypotheses = _hypotheses(request, events, limiter)
+    response(hypotheses, limiter.diagnostics())
 
 
 def _decoded_events(request: dict[str, object]) -> list[dict[str, object]]:
     try:
         artifact = json.loads(Path(model_path(request)).read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         raise BridgeError("model artifact must be local decoded-event JSON") from exc
     events = artifact.get("events") if isinstance(artifact, dict) else None
     if not isinstance(events, list):
@@ -58,12 +61,16 @@ def _decoded_events(request: dict[str, object]) -> list[dict[str, object]]:
     return events
 
 
-def _hypotheses(request: dict[str, object], events: list[dict[str, object]]) -> list[dict[str, object]]:
+def _hypotheses(
+    request: dict[str, object], events: list[dict[str, object]], limiter: SpanLimiter
+) -> list[dict[str, object]]:
     stage = request["stage"]
     hypotheses: list[dict[str, object]] = []
     tracks: dict[str, str] = {}
     for index, event in enumerate(events):
-        event_data = _event_data(request, event)
+        event_data = _event_data(limiter, event)
+        if event_data is None:
+            continue
         if stage == "note_transcription":
             hypotheses.append(_note_hypothesis(index, event, event_data))
         elif stage == "instrument_detection":
@@ -73,15 +80,16 @@ def _hypotheses(request: dict[str, object], events: list[dict[str, object]]) -> 
     return hypotheses
 
 
-def _event_data(request: dict[str, object], event: dict[str, object]) -> tuple[dict[str, object], float | None]:
+def _event_data(limiter: SpanLimiter, event: dict[str, object]) -> tuple[dict[str, object], float | None] | None:
     start = seconds_to_us(event.get("start_s"), "event start_s")
     end = seconds_to_us(event.get("end_s"), "event end_s")
-    return bounded_span(request, start, end), confidence(event.get("confidence"))
+    span = limiter.fit(start, end)
+    return None if span is None else (span, confidence(event.get("confidence")))
 
 
 def _note_hypothesis(index: int, event: dict[str, object], data: tuple[dict[str, object], float | None]) -> dict[str, object]:
-    pitch = event.get("midi_pitch")
-    if not isinstance(pitch, int) or isinstance(pitch, bool) or not 0 <= pitch <= 127:
+    pitch = integer(event.get("midi_pitch"))
+    if pitch is None or not 0 <= pitch <= 127:
         raise BridgeError("decoded note event requires midi_pitch in [0, 127]")
     item: dict[str, object] = {"hypothesis_id": f"mt3:note:{index:06d}", "span": data[0], "state": "ready", "confidence": data[1], "midi_pitch": pitch, "frequency_hz": None}
     track = event.get("track")

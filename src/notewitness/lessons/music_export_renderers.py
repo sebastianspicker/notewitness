@@ -15,6 +15,10 @@ _TICKS_PER_QUARTER = 1_000
 _US_PER_QUARTER = 1_000_000
 
 
+# Channel 10 is reserved for percussion.
+MIDI_CHANNELS = tuple(channel for channel in range(16) if channel != 9)
+
+
 class MusicExportError(RuntimeError):
     """A requested symbolic export is unsafe or cannot be projected faithfully."""
 
@@ -100,17 +104,29 @@ def _optional_number_text(value: float | None) -> str:
     return "" if value is None else _pitch_text(value)
 
 
-def midi_bytes(notes: tuple[_SymbolicNote, ...]) -> bytes:
+def midi_groups(
+    notes: Iterable[_SymbolicNote],
+) -> dict[tuple[str, str], list[_SymbolicNote]]:
+    """Group notes into MIDI tracks; unreviewed notes never share one with accepted notes."""
+
     groups: dict[tuple[str, str], list[_SymbolicNote]] = {}
     for note in notes:
         groups.setdefault(_midi_group_key(note), []).append(note)
+    return dict(sorted(groups.items()))
+
+
+def midi_bytes(notes: tuple[_SymbolicNote, ...]) -> bytes:
+    groups = midi_groups(notes)
     tempo = (
         b"\x00\xff\x51\x03"
         + _US_PER_QUARTER.to_bytes(3, "big")
         + b"\x00\xff\x2f\x00"
     )
     tracks = [tempo] + [
-        _midi_track(f"{key[0]} | {key[1]}", groups[key]) for key in sorted(groups)
+        _midi_track(
+            f"{key[0]} | {key[1]}", group, MIDI_CHANNELS[position % len(MIDI_CHANNELS)]
+        )
+        for position, (key, group) in enumerate(groups.items())
     ]
     header = b"MThd" + struct.pack(
         ">IHHH", 6, 1, len(tracks), _TICKS_PER_QUARTER
@@ -120,7 +136,7 @@ def midi_bytes(notes: tuple[_SymbolicNote, ...]) -> bytes:
     )
 
 
-def _midi_track(track_id: str, notes: list[_SymbolicNote]) -> bytes:
+def _midi_track(track_id: str, notes: list[_SymbolicNote], channel: int) -> bytes:
     events: list[tuple[int, int, int, int, bool]] = []
     for start, end, pitch, velocity in merged_midi_notes(notes):
         events.extend(
@@ -132,14 +148,17 @@ def _midi_track(track_id: str, notes: list[_SymbolicNote]) -> bytes:
     raw.extend(b"\x00\xff\x03" + _vlq(len(track_name)) + track_name)
     for moment, _order, pitch, velocity, on in sorted(events):
         raw.extend(_vlq(moment - previous))
-        raw.extend((0x90 if on else 0x80, pitch, velocity))
+        raw.extend(((0x90 if on else 0x80) | channel, pitch, velocity))
         previous = moment
     raw.extend(b"\x00\xff\x2f\x00")
     return bytes(raw)
 
 
 def _midi_group_key(note: _SymbolicNote) -> tuple[str, str]:
-    return (note.source_id, note.instrument_track_id or "track:unassigned")
+    track = note.instrument_track_id or "track:unassigned"
+    if note.review_status == "machine_suggested":
+        track += " (unreviewed)"
+    return (note.source_id, track)
 
 
 def _rounded_midi_pitch(note: _SymbolicNote) -> int:

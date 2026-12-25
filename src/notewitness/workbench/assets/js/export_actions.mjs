@@ -1,31 +1,78 @@
+/** Files written to the project's exports folder. */
+
 import { list } from "/assets/ui/value_utils.mjs";
 
+/** What a format cannot hold, in the words of a musician. */
+const LOSSES = new Map([
+  ["amplitude", "loudness"],
+  ["frequency_hz", "measured frequencies"],
+  ["midi_channels", "a channel for every track"],
+  ["midi_pitch", "fractions of a pitch"],
+  ["overlapping_same_pitch", "overlapping equal notes"],
+  ["pitch_bends", "pitch bends"],
+  ["source_span_provenance", "links to the evidence"],
+  ["timing", "times below one millisecond"],
+  ["velocity", "notes with velocity 0"],
+]);
+const EXTENSIONS = { html: "html", text: "txt", webvtt: "vtt", csv: "csv", midi: "mid" };
+
 export function createExportActions(c) {
+  const { state } = c;
+
+  const fileName = (kind, format) => {
+    return `notewitness-${kind}-${new Date().toISOString().replaceAll(":", "-")}.${EXTENSIONS[format]}`;
+  };
+
+  function confirmed(kind) {
+    const { consent } = state.exportOptions;
+    if (consent[`${kind}-rights`] && consent[`${kind}-losses`]) return true;
+    c.setNotice("Tick both boxes above the export button first.", "warning");
+    return false;
+  }
+
   async function exportMusic(format) {
-    const rights = Boolean(c.app.querySelector("[data-export-rights]")?.checked);
-    const losses = Boolean(c.app.querySelector("[data-export-losses]")?.checked);
-    if (!rights || !losses) return c.setNotice("Confirm both export decisions before creating a file from private lesson evidence.", "error");
-    const filename = `notewitness-notes-${new Date().toISOString().replaceAll(":", "-")}.${format === "midi" ? "mid" : "csv"}`;
+    if (!confirmed("music")) return;
+    // Fixed now: the request may wait behind another one while the person moves on.
+    const body = {
+      format,
+      filename: fileName("notes", format),
+      source_id: state.activeSourceId,
+      evidence_layer: state.exportOptions.musicLayer,
+      authorize_local_export: true,
+      acknowledge_export_losses: true,
+    };
     let result = null;
-    const saved = await c.runMutation("music-export", `Creating ${format.toUpperCase()} export`, async () => {
-      result = await c.request("/api/exports/music", { method: "POST", headers: c.actionHeaders(), body: JSON.stringify({ format, filename, source_id: c.state.activeSourceId, authorize_local_export: rights, acknowledge_export_losses: losses }) });
+    const saved = await c.runMutation("music-export", "Exporting", async () => {
+      result = await c.post("/api/exports/music", body);
     });
-    if (saved) { const count = list(result?.documented_losses).length; c.setNotice(`${result?.filename || filename} saved locally with ${result?.record_count || 0} notes${count ? ` and ${count} documented projection loss${count === 1 ? "" : "es"}` : ""}.`, "success"); }
+    if (!saved) return;
+    const fields = list(result?.documented_losses).map((loss) => loss.field);
+    const losses = fields.map((field) => LOSSES.get(field)).filter(Boolean);
+    const unreviewed = fields.includes("unreviewed") ? " Unreviewed notes are on tracks of their own." : "";
+    c.setNotice(`${result.filename} is in the exports folder of the project, with ${result.record_count} ${result.record_count === 1 ? "note" : "notes"}.${unreviewed}${losses.length ? ` Not kept in the file: ${losses.join(", ")}.` : ""}`, "success");
   }
 
   async function exportTranscript() {
-    const options = readTranscriptOptions();
-    if (!options.rights || !options.losses) return c.setNotice("Confirm rights authorization and format-loss acknowledgement before export.", "error");
+    if (!confirmed("transcript")) return;
+    const options = state.exportOptions;
+    const subtitles = options.format === "webvtt";
+    const body = {
+      format: options.format,
+      filename: fileName("transcript", options.format),
+      source_id: state.activeSourceId,
+      evidence_layer: options.layer,
+      authorize_local_export: true,
+      acknowledge_export_losses: true,
+      visible_timestamps: !subtitles && options.timestamps,
+      timestamp_interval_ms: Math.max(1, Math.round(options.intervalSeconds * 1000)) || 60_000,
+      pause_threshold_ms: subtitles || !options.pauseMs ? null : Number(options.pauseMs),
+    };
     let result = null;
-    const saved = await c.runMutation("transcript-export", "Creating transcript export", async () => {
-      result = await c.request("/api/exports/transcript", { method: "POST", headers: c.actionHeaders(), body: JSON.stringify(transcriptPayload(options)) });
+    const saved = await c.runMutation("transcript-export", "Exporting", async () => {
+      result = await c.post("/api/exports/transcript", body);
     });
-    if (saved) c.setNotice(`${result?.filename || "Transcript"} saved locally from ${result?.evidence_layer === "include_machine_suggestions" ? "accepted and machine-suggested" : "accepted"} evidence.`, "success");
+    if (saved) c.setNotice(`${result.filename} is in the exports folder of the project.`, "success");
   }
 
-  function selected(selector, fallback) { return c.app.querySelector(selector)?.value || fallback; }
-  function checked(selector) { return Boolean(c.app.querySelector(selector)?.checked); }
-  function readTranscriptOptions() { return { format: selected("[data-transcript-format]", "html"), evidenceLayer: selected("[data-transcript-layer]", "accepted_only"), rights: checked("[data-transcript-rights]"), losses: checked("[data-transcript-losses]"), pauseValue: selected("[data-transcript-pause]", ""), interval: Number(selected("[data-transcript-interval]", 60000)), visibleTimestamps: checked("[data-transcript-timestamps]") }; }
-  function transcriptPayload(options) { const extension = options.format === "webvtt" ? "vtt" : options.format === "text" ? "txt" : "html"; return { format: options.format, filename: `notewitness-transcript-${new Date().toISOString().replaceAll(":", "-")}.${extension}`, source_id: c.state.activeSourceId, evidence_layer: options.evidenceLayer, authorize_local_export: options.rights, acknowledge_export_losses: options.losses, visible_timestamps: options.format === "webvtt" ? false : options.visibleTimestamps, timestamp_interval_ms: Number.isInteger(options.interval) && options.interval > 0 ? options.interval : 60000, pause_threshold_ms: options.format === "webvtt" || !options.pauseValue ? null : Number(options.pauseValue) }; }
   return { exportMusic, exportTranscript };
 }

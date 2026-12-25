@@ -8,7 +8,6 @@ from dataclasses import dataclass
 MAX_TOOL_ARGUMENTS = 256
 MAX_TOOL_ARGUMENT_CHARS = 4_096
 MAX_TOOL_OUTPUT_BYTES = 2 * 1024 * 1024
-MAX_TOOL_FILE_BYTES = 512 * 1024 * 1024
 MAX_TOOL_TIMEOUT_SECONDS = 12 * 60 * 60
 
 
@@ -40,6 +39,12 @@ class LocalToolIdentityChanged(LocalToolError):
     """The executable no longer matches the bytes approved at discovery."""
 
 
+def _last_line(output: str) -> str:
+    """The last non-empty line, bounded and safe to print on a terminal."""
+    line = next((line.strip() for line in reversed(output.splitlines()) if line.strip()), "")
+    return "".join(character if character.isprintable() else "?" for character in line[:300])
+
+
 class LocalToolFailure(LocalToolError):
     def __init__(
         self,
@@ -55,9 +60,9 @@ class LocalToolFailure(LocalToolError):
         self.stdout = stdout
         self.stdout_bytes = stdout_bytes
         self.stderr = stderr
-        super().__init__(
-            f"Local tool {tool_name!r} failed with exit status {return_code}."
-        )
+        message = f"Local tool {tool_name!r} failed with exit status {return_code}."
+        reason = _last_line(stderr)
+        super().__init__(f"{message} {reason}" if reason else message)
 
 
 class NetworkIsolationUnavailable(LocalToolError):

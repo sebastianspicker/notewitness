@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 import hashlib
+import json
 from pathlib import Path
+import sqlite3
 import threading
-import time
 from typing import Any
 
 from notewitness.analysis.local_tools.contracts import LocalToolError
@@ -17,6 +19,7 @@ from notewitness.analysis.suite.adapter import (
     AnalysisCLIExecutionError,
     LocalAnalysisCLIAdapter,
     analysis_generator_parameters,
+    failure_reason,
 )
 from notewitness.analysis.suite.checkpoints import (
     MAX_RESUMABLE_CHUNKS_PER_STAGE,
@@ -44,14 +47,26 @@ from notewitness.core.analysis.analysis import (
     AnalysisRequest,
     AnalysisStage,
     JobState,
+    NoteHypothesis,
+    PitchPointHypothesis,
+    ScoreAlignmentHypothesis,
 )
 from notewitness.core.analysis.jobs import AnalysisJobSpec, DurableJob
+from notewitness.core.evidence.contract import MAX_PROJECT_BYTES
 from notewitness.core.strict_json import is_sha256_hex
 from notewitness.projects.artifacts import LocalArtifactError
-from notewitness.projects.store import ProjectStore, ProjectStoreError
+from notewitness.projects.store import (
+    REVIEW_RESERVE_BYTES,
+    ProjectStore,
+    ProjectStoreError,
+)
 
 
 MAX_RESUMABLE_STAGES = 16
+
+
+class _IdentityMismatch(JobConflictError):
+    """The caller's configuration differs from the job's; the job itself is intact."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,6 +135,7 @@ class ResumableAnalysisCoordinator:
         self._steps = steps
         self._by_stage = {step.adapter.stage: step for step in steps}
         self._owner_id = owner_id
+        self._claim_id = ""  # the name under which the store knows this run
         self._lease_seconds = float(lease_seconds)
         self._adapter_fingerprint_sha256 = adapter_fingerprint_sha256
         self._runtime_fingerprint_sha256 = runtime_fingerprint_sha256
@@ -148,6 +164,7 @@ class ResumableAnalysisCoordinator:
         )
         if job is None:
             return None
+        self._claim_id = str(job.owner_id)
         try:
             self._verify_identity(job)
             # Replays read no inputs, so the sources are re-hashed once per run.
@@ -158,32 +175,35 @@ class ResumableAnalysisCoordinator:
             for index in range(start, len(job.spec.stages)):
                 job = self._store.heartbeat(
                     job.spec.job_id,
-                    owner_id=self._owner_id,
+                    owner_id=self._claim_id,
                     lease_seconds=self._lease_seconds,
                 )
                 if job.cancel_requested:
-                    return self._store.complete(job.spec.job_id, owner_id=self._owner_id)
+                    return self._store.complete(job.spec.job_id, owner_id=self._claim_id)
                 stage = job.spec.stages[index]
-                stage_chunks, job = self._resume_stage(job, stage)
+                stage_chunks, job = self._resume_stage(job, stage, chunks)
                 if job.state is JobState.CANCELLED:
                     return job
                 current = self._store.get(job.spec.job_id)
                 if current is not None and current.cancel_requested:
-                    return self._store.complete(job.spec.job_id, owner_id=self._owner_id)
+                    return self._store.complete(job.spec.job_id, owner_id=self._claim_id)
                 chunks.extend(stage_chunks)
             if job.cancel_requested:
-                return self._store.complete(job.spec.job_id, owner_id=self._owner_id)
+                return self._store.complete(job.spec.job_id, owner_id=self._claim_id)
             require_unique_hypothesis_ids(chunk.batch for chunk in chunks)
             self._publish_once(job, chunks)
             # The evidence is in the project now, so a late cancel cannot undo it.
             return self._store.complete(
                 job.spec.job_id,
-                owner_id=self._owner_id,
+                owner_id=self._claim_id,
                 last_artifact_id="artifact:analysis-publication",
                 published=True,
             )
         except AnalysisCLICancelled:
-            return self._store.complete(job_id, owner_id=self._owner_id)
+            return self._store.complete(job_id, owner_id=self._claim_id)
+        except _IdentityMismatch:
+            self._store.release(job_id, owner_id=self._claim_id)
+            raise
         except (
             AnalysisCLIError,
             AnalysisEvidenceError,
@@ -199,12 +219,18 @@ class ResumableAnalysisCoordinator:
             try:
                 return self._store.fail(
                     job_id,
-                    owner_id=self._owner_id,
-                    reason="resumable_analysis_failed",
+                    owner_id=self._claim_id,
+                    reason=failure_reason(exc),
                 )
             except JobConflictError:
                 # The lease is genuinely lost; its new owner or recovery decides.
                 raise exc from None
+        except BaseException as exc:
+            if not isinstance(exc, Exception):
+                # An interrupt must stay resumable without waiting out the lease.
+                with suppress(JobStoreError, OSError, sqlite3.Error):
+                    self._store.release(job_id, owner_id=self._claim_id)
+            raise
 
     def _validate_spec(self, spec: AnalysisJobSpec) -> None:
         if not isinstance(spec, AnalysisJobSpec):
@@ -285,9 +311,8 @@ class ResumableAnalysisCoordinator:
         renewer = _LeaseRenewer(
             self._store,
             job.spec.job_id,
-            self._owner_id,
+            self._claim_id,
             self._lease_seconds,
-            job.lease_expires_at or 0.0,
         )
         renewer.start()
         try:
@@ -298,15 +323,15 @@ class ResumableAnalysisCoordinator:
         return batch
 
     def _resume_stage(
-        self, job: DurableJob, stage: AnalysisStage
+        self, job: DurableJob, stage: AnalysisStage, earlier: list[StageChunk]
     ) -> tuple[list[StageChunk], DurableJob]:
         """Replay persisted chunks, then execute bounded continuations to completion."""
         chunks = self._artifacts.stage_chunks(job, stage, self._replay_stage)
-        continuation = self._continuation_after(chunks)
+        continuation = continuation_after(chunks)
         checkpoint_index = 0
         if job.checkpoint_stage is stage:
-            checkpoint_index = self._checkpoint_chunk_index(job, stage, chunks)
-            checkpoint_continuation = self._continuation_after(chunks[:checkpoint_index])
+            checkpoint_index = self._artifacts.checkpoint_chunk_index(job, stage, chunks)
+            checkpoint_continuation = continuation_after(chunks[:checkpoint_index])
             if checkpoint_continuation != job.continuation_token:
                 raise ResumableAnalysisError(
                     "checkpoint continuation does not match raw replay."
@@ -325,6 +350,12 @@ class ResumableAnalysisCoordinator:
                 raise ResumableAnalysisError(
                     "analysis stage exceeded its continuation chunk limit."
                 )
+            # Chunks shorter than the renewal interval never reach the renewer.
+            job = self._store.heartbeat(
+                job.spec.job_id,
+                owner_id=self._claim_id,
+                lease_seconds=self._lease_seconds,
+            )
             try:
                 batch, raw = self._execute_stage_with_lease(job, stage, continuation)
             except AnalysisCLIExecutionError as exc:
@@ -334,19 +365,14 @@ class ResumableAnalysisCoordinator:
             path = self._artifacts.write_raw(job.spec.job_id, stage, chunk_index, raw, batch)
             chunk = StageChunk(stage, chunk_index, batch, path)
             chunks.append(chunk)
-            next_token = self._next_continuation(batch, continuation, seen_tokens)
+            next_token = next_continuation(batch, continuation, seen_tokens)
             job = self._checkpoint_chunk(job, chunk, next_token)
             current = self._store.get(job.spec.job_id)
             if current is not None and current.cancel_requested:
-                return chunks, self._store.complete(job.spec.job_id, owner_id=self._owner_id)
+                return chunks, self._store.complete(job.spec.job_id, owner_id=self._claim_id)
+            self._require_publishable_size(job, [*earlier, *chunks])
             continuation = next_token
         return chunks, job
-
-    @staticmethod
-    def _next_continuation(
-        batch: AnalysisBatch, previous: str | None, seen: set[str]
-    ) -> str | None:
-        return next_continuation(batch, previous, seen)
 
     def _resume_stage_index(self, job: DurableJob) -> int:
         if job.checkpoint_stage is None:
@@ -364,7 +390,7 @@ class ResumableAnalysisCoordinator:
             stage_chunks = self._artifacts.stage_chunks(job, stage, self._replay_stage)
             if not stage_chunks:
                 raise ResumableAnalysisError("completed stage has no durable raw response.")
-            if self._continuation_after(stage_chunks) is not None:
+            if continuation_after(stage_chunks) is not None:
                 raise ResumableAnalysisError("completed stage remains incomplete on replay.")
             chunks.extend(stage_chunks)
         return chunks
@@ -377,7 +403,7 @@ class ResumableAnalysisCoordinator:
     ) -> DurableJob:
         return self._store.checkpoint(
             job.spec.job_id,
-            owner_id=self._owner_id,
+            owner_id=self._claim_id,
             stage=chunk.stage,
             completed_span_count=(
                 0 if continuation_token is not None else len(job.spec.spans)
@@ -386,20 +412,7 @@ class ResumableAnalysisCoordinator:
             last_artifact_id=self._artifacts.raw_artifact_id(
                 job.spec.job_id, chunk.stage, chunk.index, chunk.path
             ),
-            pause=False,
         )
-
-    def _checkpoint_chunk_index(
-        self,
-        job: DurableJob,
-        stage: AnalysisStage,
-        chunks: list[StageChunk],
-    ) -> int:
-        return self._artifacts.checkpoint_chunk_index(job, stage, chunks)
-
-    @staticmethod
-    def _continuation_after(chunks: list[StageChunk]) -> str | None:
-        return continuation_after(chunks)
 
     def _publish_once(self, job: DurableJob, chunks: list[StageChunk]) -> None:
         expected_events = tuple(
@@ -414,55 +427,102 @@ class ResumableAnalysisCoordinator:
             # Checked again under the project lock instead of a compare-and-swap.
             if events_exist(payload, expected_events):
                 return
-            known = tuple(
-                hypothesis.hypothesis_id
-                for chunk in chunks
-                for hypothesis in chunk.batch.hypotheses
-                if hypothesis.__class__.__name__ in {
-                    "NoteHypothesis",
-                    "PitchPointHypothesis",
-                }
-            )
-            for chunk in chunks:
-                step = self._by_stage[chunk.stage]
-                raw = read_private(chunk.path)
-                append_analysis_batches(
-                    payload,
-                    source_id=job.spec.source_id,
-                    batches=(chunk.batch,),
-                    context=AnalysisEvidenceContext(
-                        run_token=self._artifacts.chunk_run_token(job.spec.job_id, chunk),
-                        generator_id=step.adapter.generator_id,
-                        generator_name=step.adapter.name,
-                        generator_version=step.adapter.version,
-                        model_name=step.adapter.settings.model.source_id,
-                        weight_hash_state=f"sha256:{self._model_sha256}",
-                        raw_artifact_id=self._artifacts.raw_artifact_id(
-                            job.spec.job_id, chunk.stage, chunk.index, chunk.path
-                        ),
-                        raw_artifact_sha256=hashlib.sha256(raw).hexdigest(),
-                        raw_artifact_size_bytes=len(raw),
-                        parameters=analysis_generator_parameters(
-                            step.adapter.stage,
-                            step.adapter.tool,
-                            step.adapter.settings,
-                            step.parameters,
-                        ),
-                        analysis_run_id=job.spec.job_id,
-                    ),
-                    known_note_or_pitch_ids=known,
-                )
+            self._append_chunks(payload, job, chunks, _note_or_pitch_ids(chunks))
 
-        self._project.mutate(publish)
+        self._project.mutate(publish, reserve_bytes=REVIEW_RESERVE_BYTES)
+
+    def _append_chunks(
+        self,
+        payload: dict[str, Any],
+        job: DurableJob,
+        chunks: list[StageChunk],
+        known_note_or_pitch_ids: tuple[str, ...],
+    ) -> None:
+        for chunk in chunks:
+            step = self._by_stage[chunk.stage]
+            raw = read_private(chunk.path)
+            append_analysis_batches(
+                payload,
+                source_id=job.spec.source_id,
+                batches=(chunk.batch,),
+                context=AnalysisEvidenceContext(
+                    run_token=self._artifacts.chunk_run_token(job.spec.job_id, chunk),
+                    generator_id=step.adapter.generator_id,
+                    generator_name=step.adapter.name,
+                    generator_version=step.adapter.version,
+                    model_name=step.adapter.settings.model.source_id,
+                    weight_hash_state=f"sha256:{self._model_sha256}",
+                    raw_artifact_id=self._artifacts.raw_artifact_id(
+                        job.spec.job_id, chunk.stage, chunk.index, chunk.path
+                    ),
+                    raw_artifact_sha256=hashlib.sha256(raw).hexdigest(),
+                    raw_artifact_size_bytes=len(raw),
+                    parameters=analysis_generator_parameters(
+                        step.adapter.stage,
+                        step.adapter.tool,
+                        step.adapter.settings,
+                        step.parameters,
+                    ),
+                    analysis_run_id=job.spec.job_id,
+                ),
+                known_note_or_pitch_ids=known_note_or_pitch_ids,
+            )
+
+    def _require_publishable_size(
+        self, job: DurableJob, chunks: list[StageChunk]
+    ) -> None:
+        """Stop before more engine work once the results can no longer be published."""
+        project = self._project.load().payload
+        records: dict[str, Any] = {
+            "actors": [],
+            "events": [],
+            "generators": [],
+            "sources": project["sources"],
+            "targets": [],
+        }
+        # Alignment may name notes from a stage that has not run yet.
+        referenced = tuple(
+            source_id
+            for chunk in chunks
+            for hypothesis in chunk.batch.hypotheses
+            if isinstance(hypothesis, ScoreAlignmentHypothesis)
+            for source_id in hypothesis.source_hypothesis_ids
+        )
+        self._append_chunks(
+            records, job, chunks, _note_or_pitch_ids(chunks) + referenced
+        )
+        del records["sources"]
+        # The layout ProjectStore writes; the current file may still be indented.
+        size = sum(
+            len(json.dumps(part, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            for part in (project, records)
+        )
+        limit = MAX_PROJECT_BYTES - REVIEW_RESERVE_BYTES
+        if size > limit:
+            results = sum(len(chunk.batch.hypotheses) for chunk in chunks)
+            raise AnalysisEvidenceError(
+                f"{results} analysis results would grow project.json to about "
+                f"{size} bytes; imports may use up to {limit} bytes, the rest is kept "
+                "for review decisions. Analyse a shorter span or fewer stages."
+            )
 
     def _verify_identity(self, job: DurableJob) -> None:
+        persisted = self._artifacts.identity(job.spec.job_id)
+        current = self._identity_payload(job.spec)
+        # The spec only repeats what was enqueued, so compare the configured media.
+        media = self._steps[0].adapter.settings.media
+        current |= {"source_id": media.source_id, "source_sha256": media.sha256}
+        if persisted != current:
+            raise _IdentityMismatch(
+                "persisted model or job identity changed "
+                f"({_identity_differences(persisted, current)}); refusing resume. "
+                "Repeat the original options."
+            )
         self._validate_spec(job.spec)
-        if self._artifacts.identity(job.spec.job_id) != self._identity_payload(job.spec):
-            raise JobConflictError("persisted model or job identity changed; refusing resume")
 
     def _identity_payload(self, spec: AnalysisJobSpec) -> dict[str, object]:
         first = self._steps[0].adapter.settings
-        return {
+        payload = {
             "adapter_fingerprint_sha256": spec.adapter_fingerprint_sha256,
             "executable": {
                 "changed_ns": self._steps[0].adapter.tool.identity.changed_ns,
@@ -518,6 +578,8 @@ class ResumableAnalysisCoordinator:
                 for step in self._steps
             ],
         }
+        # Compare and persist JSON types; a tuple parameter is stored as a list.
+        return json.loads(json.dumps(payload))
 
     def _source_sha256(self, job_id: str) -> str:
         job = self._store.get(job_id)
@@ -532,6 +594,43 @@ class ResumableAnalysisCoordinator:
         return job.spec.score_sha256
 
 
+def _identity_differences(
+    persisted: Mapping[str, object], current: Mapping[str, object]
+) -> str:
+    """Name the differing top-level keys, and for stages the stage and field."""
+    names: list[str] = []
+    for key in sorted(persisted.keys() | current.keys()):
+        before, after = persisted.get(key), current.get(key)
+        if before == after:
+            continue
+        if (
+            key == "stages"
+            and isinstance(before, list)
+            and isinstance(after, list)
+            and len(before) == len(after)
+        ):
+            fields = [
+                f"{new['stage']}: {field}"
+                for old, new in zip(before, after, strict=True)
+                if isinstance(old, dict)
+                for field in sorted(old.keys() | new.keys())
+                if old.get(field) != new.get(field)
+            ]
+            if fields:
+                key = f"stages ({', '.join(fields)})"
+        names.append(key)
+    return ", ".join(names)
+
+
+def _note_or_pitch_ids(chunks: list[StageChunk]) -> tuple[str, ...]:
+    return tuple(
+        hypothesis.hypothesis_id
+        for chunk in chunks
+        for hypothesis in chunk.batch.hypotheses
+        if isinstance(hypothesis, (NoteHypothesis, PitchPointHypothesis))
+    )
+
+
 _MAX_LEASE_RENEWAL_SECONDS = 30.0
 
 
@@ -544,11 +643,9 @@ class _LeaseRenewer:
         job_id: str,
         owner_id: str,
         lease_seconds: float,
-        lease_expires_at: float,
     ) -> None:
         self._store = store
         self._job_id = job_id
-        self._lease_expires_at = lease_expires_at
         self._owner_id = owner_id
         self._lease_seconds = lease_seconds
         self._interval_seconds = min(lease_seconds / 3, _MAX_LEASE_RENEWAL_SECONDS)
@@ -570,16 +667,15 @@ class _LeaseRenewer:
     def _renew(self) -> None:
         while not self._stopped.wait(self._interval_seconds):
             try:
-                job = self._store.heartbeat(
+                self._store.heartbeat(
                     self._job_id,
                     owner_id=self._owner_id,
                     lease_seconds=self._lease_seconds,
                 )
-                self._lease_expires_at = job.lease_expires_at or 0.0
             except Exception as exc:
-                # Only lost ownership or an expired lease is terminal; a transient
-                # store error such as ``database is locked`` is retried.
-                if isinstance(exc, JobConflictError) or time.time() >= self._lease_expires_at:
+                # Only lost ownership is terminal; a transient store error such as
+                # ``database is locked`` is retried, also after the lease expired.
+                if isinstance(exc, JobConflictError):
                     self._failure = exc
                     self._stopped.set()
                     return

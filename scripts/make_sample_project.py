@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import shlex
 import struct
 import sys
 import tempfile
@@ -65,19 +66,24 @@ SUGGESTIONS = (
     ),
 )
 
+# Notes of this length repeat within each tone.
+NOTE_S = 0.8
 # (start_s, duration_s, frequency_hz); gaps between tones are silence.
 TONES = ((1, 4, 220.0), (6, 5, 440.0), (12, 4, 330.0), (17, 5, 523.25))
 
 
 def write_wav(path: Path) -> None:
-    """Write a mono 16-bit WAV of sine tones separated by silence."""
+    """Write a mono 16-bit WAV of fading notes separated by silence."""
     frames = bytearray()
     for index in range(SAMPLE_RATE * DURATION_S):
         second = index / SAMPLE_RATE
         sample = 0.0
         for start, length, frequency in TONES:
             if start <= second < start + length:
-                sample = 0.3 * math.sin(2 * math.pi * frequency * second)
+                note = int((second - start) / NOTE_S)
+                age = (second - start) - note * NOTE_S
+                level = (0.6, 0.3, 0.45)[note % 3] * min(1.0, age / 0.02) * math.exp(-3 * age)
+                sample = level * math.sin(2 * math.pi * frequency * second)
         frames += struct.pack("<h", int(sample * 32767))
     with wave.open(str(path), "wb") as handle:
         handle.setnchannels(1)
@@ -90,7 +96,8 @@ def check_destination(destination: Path) -> Path:
     resolved = destination.resolve()
     if destination.exists() or destination.is_symlink():
         raise ValueError(f"destination already exists: {destination}")
-    if resolved == ROOT or ROOT in resolved.parents:
+    # samefile also sees a different spelling of the same folder.
+    if any(parent.exists() and parent.samefile(ROOT) for parent in resolved.parents):
         raise ValueError(f"destination must be outside the repository: {resolved}")
     return resolved
 
@@ -166,7 +173,7 @@ def main() -> int:
                 "project": str(destination),
                 "media_source": imported.source_id,
                 "suggestions": len(SUGGESTIONS),
-                "open_with": f"PYTHONPATH=src python3 -m notewitness workbench {destination}",
+                "open_with": f"PYTHONPATH=src python3 -m notewitness workbench {shlex.quote(str(destination))}",
             },
             ensure_ascii=False,
             indent=2,

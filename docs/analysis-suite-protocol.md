@@ -14,7 +14,8 @@ argument list:
 analysis-suite --request request.json
 ```
 
-It runs the executable in a new owner-private temporary directory.
+It runs the executable in a new owner-private temporary directory below the
+project's `runs/` directory.
 `request.json` is UTF-8 JSON at mode `0600`, and the directory is mode `0700`.
 The adapter applies finite timeout, argument, and output bounds and requests
 network denial. The executable must read the relative request file and write
@@ -23,8 +24,8 @@ output.
 
 The input file is limited to 2 MiB, a maximum JSON depth of 32, finite numbers
 only, and bounded strings and collections. Duplicate JSON object keys are
-rejected. The stdout response shares the 2 MiB limit, and the adapter accepts at
-most 50,000 hypotheses.
+rejected. The stdout response is limited to 8 MiB and stderr to 2 MiB, and the
+adapter accepts at most 50,000 hypotheses.
 
 ## Schema version 1 request
 
@@ -113,7 +114,7 @@ The executable must emit one JSON object with exactly these keys:
 
 ```json
 {
-  "state": "ready",
+  "state": "not_detected",
   "hypotheses": [],
   "diagnostics": [],
   "continuation_token": null
@@ -122,12 +123,25 @@ The executable must emit one JSON object with exactly these keys:
 
 `state` is one of `ready`, `unknown`, `not_detected`, `not_applicable`,
 `not_alignable`, `unsupported`, `uncertain`, `incomplete`, `cancelled`, or
-`failed`. Diagnostics are unique bounded strings. Each hypothesis has exactly
+`failed`. Diagnostics are at most 64 unique strings of at most 1,024 characters.
+
+`ready` needs at least one hypothesis, and every hypothesis must be `ready`.
+`uncertain` needs hypotheses, at least one of them `uncertain` or `unknown`.
+`incomplete` needs a continuation token and may have no hypotheses, for example
+for a silent stretch. Every other state must have no hypotheses.
+
+`unsupported`, `cancelled`, and `failed` end the stage without publishing.
+Only the durable runner accepts `incomplete`; `--one-shot` and the workbench
+reject it. A stage has at most 64 chunks.
+
+Hypothesis IDs must be unique across all stages and chunks of a run. Each
+hypothesis has exactly
 `hypothesis_id`, `span`, `state`, and `confidence`, plus the fields for its
 stage:
 
 - `activity_segmentation`: `kind`, nullable and one of `speech`, `music`,
-  `sung_or_hummed`, `speech_over_music`, `silence`, or `other_sound`.
+  `sung_or_hummed`, `speech_over_music`, `silence`, or `other_sound`. A null
+  kind is not allowed for `ready` and is published as `local:unknown_activity`.
 - `anonymous_diarization`: nullable `anonymous_cluster_id`, required for `ready`.
 - `note_transcription`: required `midi_pitch` (0–127 or null) and `frequency_hz`
   (positive or null), plus optional `source_track_id`, `amplitude` (0–1),
@@ -148,17 +162,32 @@ MIDI pitch or frequency, and a ready pitch point needs frequency. Alignment
 `outcome` is `aligned`, `unknown`, `not_detected`, `not_applicable`, or
 `not_alignable`, and `aligned` requires a score ID and position.
 
+`source_hypothesis_ids` must name note or pitch hypothesis IDs of the same run.
+The request does not carry those IDs, so a run with only score alignment can
+only send an empty list.
+
+All results of a run must fit in `project.json`, which is limited to 8 MiB. The
+durable runner stops the job as soon as the results so far would not fit; the
+last tenth of the file is reserved for review decisions.
+
+A tool may keep every processor core busy until its timeout ends the run, and may
+write files of up to 512 MiB each.
+
 ## Failure, replay, and provenance
 
 The durable runner stores raw stdout privately for every completed stage. If the
-process fails or stdout is invalid, it still retains bounded stdout for private
-recovery but publishes no invalid result. Resuming revalidates raw UTF-8 JSON
+process exits with an error or stdout is invalid, it still retains bounded
+stdout for private recovery but publishes no invalid result. A timeout or an
+output-limit failure retains no stdout. A failed job keeps a failure reason of at
+most 1,000 characters, which can include the end of stderr. Resuming revalidates raw UTF-8 JSON
 through the same parser and replays completed stages without invoking the
 executable. It refuses changed source, model, adapter, runtime, score, or
 settings identities. The adapter fingerprint includes the executable's captured
 byte and filesystem identity, which the runner checks immediately before and
 after each execution; a changed executable cannot publish raw output or graph
-evidence. Cancellation is a durable job state, not an accepted analysis result.
+evidence. A resume with a different job identity, such as another timeout, is
+refused and leaves the job paused. An interrupted run also leaves the job paused.
+Cancellation is a durable job state, not an accepted analysis result.
 
 The caller must declare adapter, model, and score licenses at the CLI boundary.
 Neither that provenance nor successful execution proves external-tool safety,

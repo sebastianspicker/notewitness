@@ -27,34 +27,34 @@ def serve_workbench(
     """Serve one project until interrupted, never binding beyond loopback."""
 
     server = LocalWorkbenchServer(project_root, port, runtime_config_path=runtime_config_path)
-    url = f"{server.origin}/"
-    if open_browser:
-        launch_url = server.launch_url
-        if webbrowser.open(launch_url, new=2, autoraise=True):
-            print(json.dumps({"network_mode": "loopback_only", "url": url}), flush=True)
+    try:
+        url = f"{server.origin}/"
+        if open_browser:
+            launch_url = server.launch_url
+            if webbrowser.open(launch_url, new=2, autoraise=True):
+                print(json.dumps({"network_mode": "loopback_only", "url": url}), flush=True)
+            else:
+                print(
+                    json.dumps(
+                        {
+                            "launch_url": launch_url,
+                            "network_mode": "loopback_only",
+                            "notice": "Browser launch failed; this single-use URL grants access to the private workbench.",
+                        }
+                    ),
+                    flush=True,
+                )
         else:
             print(
                 json.dumps(
                     {
-                        "launch_url": launch_url,
+                        "launch_url": server.launch_url,
                         "network_mode": "loopback_only",
-                        "notice": "Browser launch failed; this single-use URL grants access to the private workbench.",
+                        "notice": "This single-use URL grants access to the private workbench.",
                     }
                 ),
                 flush=True,
             )
-    else:
-        print(
-            json.dumps(
-                {
-                    "launch_url": server.launch_url,
-                    "network_mode": "loopback_only",
-                    "notice": "This single-use URL grants access to the private workbench.",
-                }
-            ),
-            flush=True,
-        )
-    try:
         _start_relaunch_listener(server, sys.stdin)
         server.serve_forever(poll_interval=0.25)
     except KeyboardInterrupt:

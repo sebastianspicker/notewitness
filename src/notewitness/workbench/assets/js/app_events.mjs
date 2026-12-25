@@ -1,11 +1,183 @@
-import { encodeId } from "/assets/ui/value_utils.mjs";
+/** Clicks, input and keys, translated into actions. */
+
 import { reviewItems } from "/assets/ui/filter_utils.mjs";
+import { encodeId } from "/assets/ui/value_utils.mjs";
+
+const TEXT_CONTROLS = "input, textarea, select, [contenteditable=true]";
 
 export function createEventHandlers(c) {
-  function handleClick(event) { const tab = event.target.closest("[data-tab]"); if (tab) return c.selectPanel(tab.dataset.tab, tab.getAttribute("role") === "tab"); const seek = event.target.closest("[data-seek]"); if (seek) return c.seek(Number(seek.dataset.seek), seek.dataset.source); const evidence = [["[data-accept]", (button) => c.acceptSuggestion(button.dataset.accept)], ["[data-reject]", (button) => c.rejectSuggestion(button.dataset.reject)], ["[data-accept-relation]", (button) => c.reviewRelation(button.dataset.acceptRelation, "accept")], ["[data-reject-relation]", (button) => c.reviewRelation(button.dataset.rejectRelation, "reject")], ["[data-revise]", (button) => c.openRevision(button.dataset.revise, "revise-suggestion")], ["[data-edit]", (button) => c.openRevision(button.dataset.edit, "revise-accepted")]].find(([selector]) => event.target.closest(selector)); if (evidence) return evidence[1](event.target.closest(evidence[0])); const row = event.target.closest("[data-select-review]"); if (row) return c.selectReview(row.dataset.selectReview); const cancel = event.target.closest("[data-cancel-job]"); if (cancel) return c.jobAction(cancel.dataset.cancelJob, "cancel"); const retry = event.target.closest("[data-retry-job]"); if (retry) return c.jobAction(retry.dataset.retryJob, "retry"); const action = event.target.closest("[data-action]"); if (action?.dataset.action === "open-reviewer-setup") return c.openReviewerSetup(); if (action) c.action(action.dataset.action); }
-  function handleChange(event) { const target = event.target; if (target.matches("[data-author]")) { c.state.authorId = target.value; c.renderPreservingPlayback(); } else if (target.matches("[data-source-select]")) c.switchSource(target.value); else if (target.matches("[data-review-kind]")) { c.state.reviewKind = target.value; c.refreshReviewSurface(); } else if (target.matches("[data-transcript-format]")) { c.state.transcriptExportFormat = target.value; c.renderPreservingPlayback(); } else if (target.matches("[data-lane-kind]")) { if (target.checked) c.state.visibleLaneKinds.add(target.dataset.laneKind); else c.state.visibleLaneKinds.delete(target.dataset.laneKind); c.refreshTimeline(); } else if (target.matches("[data-practice]")) c.updatePractice(target); else if (target.matches("[data-import-file]")) c.importMedia(target.files?.[0]); }
-  function handleInput(event) { if (!event.target.matches("[data-query]")) return; c.state.query = event.target.value; const cursor = event.target.selectionStart; c.refreshReviewSurface(); const replacement = c.app.querySelector("[data-query]"); replacement?.focus(); replacement?.setSelectionRange(cursor, cursor); }
-  function handleSubmit(event) { if (!event.target.matches("[data-dialog-form]")) return; event.preventDefault(); if (event.target.reportValidity()) c.submitDialog(event.target); }
-  function handleKeydown(event) { const tab = event.target.closest('[role="tab"]'); if (tab && ["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) { event.preventDefault(); const tabs = [...c.app.querySelectorAll('[role="tab"]')]; const index = tabs.indexOf(tab); const next = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : (index + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length; return c.selectPanel(tabs[next]?.dataset.tab, true); } if (event.metaKey || event.ctrlKey || event.altKey || event.target.matches("input, textarea, select, button, [contenteditable=true]")) return; const row = event.target.closest("[data-select-review]"); if (row && event.key === "Enter") { event.preventDefault(); return c.selectReview(row.dataset.selectReview, true); } const key = event.key.toLocaleLowerCase(); const items = reviewItems(c.state); const current = Math.max(0, items.findIndex((item) => encodeId(item.event_id) === c.state.activeReviewId)); if (c.state.activePanel === "review" && ["arrowdown", "j", "arrowup", "k"].includes(key) && items.length) { event.preventDefault(); const offset = key === "arrowdown" || key === "j" ? 1 : -1; const next = (current + offset + items.length) % items.length; return c.selectReview(encodeId(items[next].event_id), true); } if (c.state.activePanel === "review" && key === "a" && c.state.activeReviewId) { event.preventDefault(); return c.acceptSuggestion(c.state.activeReviewId); } if (c.state.activePanel === "review" && key === "x" && c.state.activeReviewId) { event.preventDefault(); return c.rejectSuggestion(c.state.activeReviewId); } if (c.state.activePanel === "review" && key === "r" && c.state.activeReviewId) { event.preventDefault(); return c.openRevision(c.state.activeReviewId, "revise-suggestion"); } if (/^[1-7]$/.test(event.key)) { const lanes = [...c.app.querySelectorAll("[data-lane]")]; const lane = lanes.find((item) => item.querySelector("kbd")?.textContent?.trim() === event.key) || lanes[0]; if (lane) { event.preventDefault(); lane.scrollIntoView({ block: "nearest" }); lane.querySelector("button")?.focus(); } } else if (event.key === " ") { event.preventDefault(); c.action("play"); } }
+  const { app, state } = c;
+
+  function spanOf(button) {
+    return [Number(button.dataset.start), Number(button.dataset.end), button.dataset.source];
+  }
+
+  /** First match wins, so the inner controls of a row come before the row itself. */
+  const clicks = [
+    ["[data-tab]", (tab) => c.selectPanel(tab.dataset.tab, true)],
+    ["[data-play-span]", (button) => {
+      const row = button.closest("[data-select-review]");
+      if (row) c.selectReview(row.dataset.selectReview);
+      c.playSpan(...spanOf(button));
+    }],
+    ["[data-review]", (item) => {
+      openSuggestion(item.dataset.review);
+      c.playSpan(...spanOf(item));
+    }],
+    ["[data-seek]", (button) => c.seek(Number(button.dataset.seek), button.dataset.source, true)],
+    ["[data-accept]", (button) => c.acceptSuggestion(button.dataset.accept)],
+    ["[data-reject]", (button) => c.rejectSuggestion(button.dataset.reject)],
+    ["[data-revise]", (button) => c.openRevision(button.dataset.revise, "revise-suggestion")],
+    ["[data-edit]", (button) => c.openRevision(button.dataset.edit, "revise-accepted")],
+    ["[data-withdraw]", (button) => c.withdrawDecision(decodeURIComponent(button.dataset.withdraw))],
+    ["[data-accept-relation]", (button) => c.reviewRelation(button.dataset.acceptRelation, "accept")],
+    ["[data-reject-relation]", (button) => c.reviewRelation(button.dataset.rejectRelation, "reject")],
+    ["[data-select-review]", (row) => c.selectReview(row.dataset.selectReview, true)],
+    ["[data-cancel-job]", (button) => c.jobAction(button.dataset.cancelJob, "cancel")],
+    ["[data-retry-job]", (button) => c.jobAction(button.dataset.retryJob, "retry")],
+    ["[data-action]", (button) => c.action(button.dataset.action)],
+  ];
+
+  function handleClick(event) {
+    for (const [selector, handle] of clicks) {
+      const target = event.target.closest(selector);
+      if (target) return handle(target);
+    }
+    return undefined;
+  }
+
+  /** From the timeline a suggestion may be hidden by another tab or a filter. */
+  function openSuggestion(id) {
+    if (state.activePanel !== "review") c.selectPanel("review");
+    if (!reviewItems(state).some((item) => encodeId(item.event_id) === id)) {
+      state.query = "";
+      state.reviewKind = "all";
+      c.refreshPanel();
+    }
+    c.selectReview(id);
+  }
+
+  const changes = [
+    ["[data-author]", (field) => { state.authorId = field.value; c.render(); }],
+    ["[data-source-select]", (field) => c.switchSource(field.value)],
+    ["[data-review-kind]", (field) => { state.reviewKind = field.value; c.refreshReviewSurface(); }],
+    ["[data-attribution]", (field) => c.setAttribution(field.dataset.attribution, field.value)],
+    ["[data-lane-kind]", (field) => {
+      if (field.checked) state.visibleLaneKinds.add(field.dataset.laneKind);
+      else state.visibleLaneKinds.delete(field.dataset.laneKind);
+      c.refreshTimeline();
+    }],
+    ["[data-practice]", (field) => c.updatePractice(field.dataset.practice, field.checked)],
+    ["[data-import-file]", (field) => c.importMedia(field.files?.[0])],
+    ["[data-run-kind]", (field) => { state.runKind = field.value; }],
+    ["[data-tempo]", (field) => c.setTempo(field.value)],
+    ["[data-consent]", (field) => { state.exportOptions.consent[field.dataset.consent] = field.checked; }],
+    ["[data-export]", (field) => {
+      const { type, checked, value } = field;
+      state.exportOptions[field.dataset.export] = type === "checkbox" ? checked : type === "number" ? Number(value) : value;
+      if (["format", "layer", "musicLayer"].includes(field.dataset.export)) c.refreshContextInspector();
+    }],
+  ];
+
+  function handleChange(event) {
+    const entry = changes.find(([selector]) => event.target.matches(selector));
+    entry?.[1](event.target);
+  }
+
+  function handleInput(event) {
+    const { target } = event;
+    if (target.matches("[data-dialog-field]") && state.dialog) {
+      state.dialog.values[target.dataset.dialogField] = target.value;
+    } else if (target.matches("[data-query]")) {
+      state.query = target.value;
+      c.refreshReviewSurface();
+    }
+  }
+
+  function handleSubmit(event) {
+    if (!event.target.matches("[data-dialog-form]")) return;
+    event.preventDefault();
+    if (event.target.reportValidity()) c.submitDialog();
+  }
+
+  function neighbour(items, current, key) {
+    if (key === "Home") return items[0];
+    if (key === "End") return items.at(-1);
+    return items[items.indexOf(current) + (key === "ArrowRight" ? 1 : -1)];
+  }
+
+  /** Arrow keys inside the tabs and inside one track of the timeline. */
+  function moveSideways(event) {
+    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return false;
+    const tab = event.target.closest('[role="tab"]');
+    const item = event.target.closest(".lane-item");
+    if (!tab && !item) return false;
+    event.preventDefault();
+    const items = [...(tab ? tab.parentElement : item.parentElement).children];
+    const next = neighbour(items, tab || item, event.key);
+    if (!next) return true;
+    if (tab) c.selectPanel(next.dataset.tab, true);
+    else {
+      item.tabIndex = -1;
+      next.tabIndex = 0;
+      next.focus();
+    }
+    return true;
+  }
+
+  function moveInList(offset) {
+    const items = reviewItems(state);
+    const current = items.findIndex((item) => encodeId(item.event_id) === state.activeReviewId);
+    const next = items[Math.max(0, Math.min(items.length - 1, current + offset))];
+    if (next) c.selectReview(encodeId(next.event_id), true);
+  }
+
+  const steps = { j: 1, arrowdown: 1, k: -1, arrowup: -1 };
+  const decisions = {
+    a: (id) => c.acceptSuggestion(id),
+    x: (id) => c.rejectSuggestion(id),
+    r: (id) => c.openRevision(id, "revise-suggestion"),
+  };
+
+  function playSelection() {
+    const button = app.querySelector("[data-context-inspector] [data-play-span]");
+    if (button) c.playSpan(...spanOf(button));
+  }
+
+  function focusTrack(number) {
+    const track = [...app.querySelectorAll("[data-lane]")]
+      .find((lane) => lane.querySelector("kbd")?.textContent.trim() === number);
+    track?.scrollIntoView({ block: "nearest" });
+    track?.querySelector('.lane-item[tabindex="0"]')?.focus();
+  }
+
+  function handleKeydown(event) {
+    if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || state.dialog) return;
+    const target = event.target instanceof Element ? event.target : document.body;
+    if (moveSideways(event)) return;
+    if (target.matches(TEXT_CONTROLS)) {
+      if (event.key === "Enter" && target.matches("[data-attribution]")) {
+        event.preventDefault();
+        c.focusSelection();
+      }
+      return;
+    }
+    const key = event.key.toLowerCase();
+    const onCard = target.matches("[data-claim]");
+    // Buttons keep Space and Enter, except the selected card, where Space plays.
+    if (target.matches("button, summary, a") && !onCard && (key === " " || key === "enter")) return;
+    if (target.matches("[data-timeline-scroll]") && key.startsWith("arrow")) return;
+    const reviewing = state.activePanel === "review" && state.activeReviewId;
+    if (reviewing && key in steps) moveInList(steps[key]);
+    else if (reviewing && key in decisions) {
+      if (!event.repeat) decisions[key](state.activeReviewId);
+    } else if (reviewing && key === "s") playSelection();
+    else if (reviewing && key === "l") c.toggleLoop();
+    else if (key === " ") c.togglePlayback();
+    else if (/^[1-7]$/.test(key)) focusTrack(key);
+    else return;
+    event.preventDefault();
+  }
+
   return { handleClick, handleChange, handleInput, handleSubmit, handleKeydown };
 }

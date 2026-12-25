@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -25,8 +26,15 @@ _object_without_duplicate_keys = reject_duplicate_keys(
 )
 
 
-def _reject_nonstandard_number(value: str) -> None:
+def reject_nonstandard_number(value: str) -> None:
     raise ValueError(f"non-standard JSON number {value!r}")
+
+
+def finite_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        reject_nonstandard_number(value)
+    return number
 
 
 def _exceeds_json_depth(value: object) -> bool:
@@ -60,7 +68,8 @@ def load_payload(path: str | Path) -> dict[str, Any]:
         payload = json.loads(
             text,
             object_pairs_hook=_object_without_duplicate_keys,
-            parse_constant=_reject_nonstandard_number,
+            parse_constant=reject_nonstandard_number,
+            parse_float=finite_float,
         )
     except UnicodeDecodeError as exc:
         raise EvidenceGraphError(

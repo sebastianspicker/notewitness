@@ -58,8 +58,6 @@ def render_webvtt(
     for segment in document.segments:
         start_ms = segment.start_us // 1_000
         end_ms = max(start_ms + 1, (segment.end_us + 999) // 1_000)
-        if end_ms <= start_ms:
-            raise ValueError("WebVTT cues require increasing timestamps.")
         text = _vtt_escape(
             f"{_speaker_prefix(segment.anonymous_speaker_cluster).strip()} "
             f"{_single_line(segment.text)}".strip()

@@ -382,7 +382,7 @@ class OpenAIRelationSuggester:
 
         try:
             decoded = json.loads("".join(text_parts))
-        except json.JSONDecodeError as exc:
+        except (ValueError, RecursionError) as exc:
             raise OpenAIOutputError(
                 "OpenAI structured output was not valid JSON."
             ) from exc

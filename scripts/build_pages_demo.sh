@@ -88,7 +88,6 @@ if test ! -d "$screenshot_source"; then
   exit 1
 fi
 mkdir -p "$site_dir/assets/screenshots"
-cp "$screenshot_source"/*.png "$site_dir/assets/screenshots/"
 
 PYTHONPATH="$repo_dir/src" python3 "$script_dir/build_demo_state.py" \
   | node "$script_dir/render_pages_demo.mjs" \
@@ -96,6 +95,12 @@ PYTHONPATH="$repo_dir/src" python3 "$script_dir/build_demo_state.py" \
   | sed 's#/assets/#./assets/#g' > "$site_dir/index.html"
 
 python3 "$script_dir/assemble_pages_tour.py" > "$site_dir/tour.html"
+# Copy exactly the captures the tour names; a missing one stops the build.
+grep -o 'src="./assets/screenshots/[^"]*"' "$site_dir/tour.html" \
+  | sed 's#.*/##; s#"$##' \
+  | while IFS= read -r screenshot; do
+      cp "$screenshot_source/$screenshot" "$site_dir/assets/screenshots/$screenshot"
+    done
 touch "$site_dir/.nojekyll"
 
 if find "$site_dir" -type l -print -quit | grep -q .; then
@@ -132,7 +137,7 @@ fixture_sha256=$(shasum -a 256 "$repo_dir/examples/synthetic-lesson/project.json
 } > "$site_dir/release.json"
 
 grep -Fq 'data-demo-mode="mock"' "$site_dir/index.html"
-grep -Fq "Mock lesson · browser-only" "$site_dir/index.html"
+grep -Fq "Demo with made-up data." "$site_dir/index.html"
 grep -Fq "Changes reset on reload" "$site_dir/index.html"
 grep -Fq "default-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'" "$site_dir/index.html"
 grep -Fq 'data-demo-panel="review"' "$site_dir/index.html"
@@ -143,15 +148,10 @@ grep -Fq "data-reject=" "$site_dir/index.html"
 grep -Fq "data-revise=" "$site_dir/index.html"
 grep -Fq "data-context-inspector" "$site_dir/index.html"
 grep -Fq "applyMockDecision" "$site_dir/assets/pages-demo.js"
-grep -Fq "tour.html" "$site_dir/assets/pages-demo.js"
+grep -Fq 'href="./tour.html"' "$site_dir/index.html"
 grep -Fq "Screenshot tour" "$site_dir/tour.html"
 grep -Fq 'href="./index.html"' "$site_dir/tour.html"
 grep -Fq 'src="./assets/screenshots/' "$site_dir/tour.html"
-screenshot_count=$(find "$site_dir/assets/screenshots" -type f -name '*.png' | wc -l | tr -d ' ')
-if test "$screenshot_count" -lt 4; then
-  echo "Pages tour must include at least four screenshots" >&2
-  exit 1
-fi
 python3 -m json.tool "$site_dir/release.json" >/dev/null
 grep -Fq '"synthetic_fixture_sha256"' "$site_dir/release.json"
 review_cards=$(grep -o 'data-review-card=' "$site_dir/index.html" | wc -l | tr -d ' ')

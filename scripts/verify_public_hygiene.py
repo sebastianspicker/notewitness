@@ -36,6 +36,9 @@ BANNED_ROOT_DIRECTORIES = frozenset(
 BANNED_ANY_DEPTH_DIRECTORIES = frozenset(
     {".agent", ".agents", ".ai", ".claude", ".codex", ".cursor", ".serena", "media", "models"}
 )
+# A NoteWitness project may lie in the checkout under any name.
+PROJECT_DIRECTORIES = frozenset({"exports", "runs"})
+MAX_CHECKED_TEXT_BYTES = 2 * 1024 * 1024
 BANNED_FILENAMES = frozenset(
     {
         ".ds_store",
@@ -63,6 +66,7 @@ BANNED_SUFFIXES = frozenset(
         ".bin",
         ".caf",
         ".ckpt",
+        ".csv",
         ".db",
         ".flac",
         ".gguf",
@@ -89,6 +93,7 @@ BANNED_SUFFIXES = frozenset(
         ".opus",
         ".orig",
         ".p12",
+        ".pdf",
         ".pem",
         ".pfx",
         ".pt",
@@ -97,10 +102,13 @@ BANNED_SUFFIXES = frozenset(
         ".safetensors",
         ".sqlite",
         ".sqlite3",
+        ".srt",
         ".tmp",
+        ".vtt",
         ".wav",
         ".webm",
         ".wma",
+        ".zip",
     }
 )
 SENSITIVE_TEXT_PATTERNS = (
@@ -187,6 +195,11 @@ def path_violations(path: Path) -> tuple[str, ...]:
         problems.append("local or private directory")
     if any(part.casefold() in BANNED_ANY_DEPTH_DIRECTORIES for part in path.parts[:-1]):
         problems.append("local or private directory")
+    folders = [part.casefold() for part in path.parts]
+    if folders[0] != "src" and PROJECT_DIRECTORIES.intersection(folders[:-1]):
+        problems.append("private project output")
+    if folders[-1] == "project.json" and folders[0] != "examples":
+        problems.append("private project document")
     if path.name.casefold() in BANNED_FILENAMES:
         problems.append("disallowed local or development-process file")
     if path.name == ".env" or path.name.startswith(".env."):
@@ -224,8 +237,10 @@ def filesystem_violations(path: Path, *, root: Path = ROOT) -> tuple[str, ...]:
 
 def content_violations(path: Path) -> tuple[str, ...]:
     absolute = ROOT / path
-    if path.suffix.casefold() not in TEXT_SUFFIXES or absolute.stat().st_size > 2 * 1024 * 1024:
+    if path.suffix.casefold() not in TEXT_SUFFIXES:
         return ()
+    if absolute.stat().st_size > MAX_CHECKED_TEXT_BYTES:
+        return ("text file too large to check",)
     contents = absolute.read_text(encoding="utf-8", errors="strict")
     return text_violations(
         contents,

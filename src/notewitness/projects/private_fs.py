@@ -6,8 +6,10 @@ from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 import ctypes
 import errno
+import fcntl
 import os
 from pathlib import Path
+import shlex
 import stat
 import sys
 from typing import Self
@@ -163,7 +165,7 @@ def write_new_private_file(directory_descriptor: int, name: str, contents: bytes
             descriptor = None
             temporary_file.write(contents)
             temporary_file.flush()
-            os.fsync(temporary_file.fileno())
+            flush_to_disk(temporary_file.fileno())
         os.link(
             temporary_name,
             name,
@@ -178,6 +180,24 @@ def write_new_private_file(directory_descriptor: int, name: str, contents: bytes
             os.close(descriptor)
         with suppress(FileNotFoundError):
             os.unlink(temporary_name, dir_fd=directory_descriptor)
+
+
+def flush_to_disk(descriptor: int) -> None:
+    """Flush one file through the drive's cache where the system allows it."""
+    # On macOS fsync leaves the data in the drive's cache; see fsync(2).
+    command = getattr(fcntl, "F_FULLFSYNC", None)
+    if command is not None:
+        try:
+            fcntl.fcntl(descriptor, command)
+            return
+        except OSError:
+            pass  # Some filesystems do not support it.
+    os.fsync(descriptor)
+
+
+def mode_repair_hint(path: Path) -> str:
+    """Say how to make one of the user's own directories private again."""
+    return f"{path} needs mode 0700. Run: chmod 700 {shlex.quote(str(path))}"
 
 
 def require_private_regular(metadata: os.stat_result, label: str) -> None:
@@ -342,4 +362,5 @@ def _require_private_directory(metadata: os.stat_result, label: Path) -> None:
     if not stat.S_ISDIR(metadata.st_mode):
         raise PrivatePathError(f"private path is not a directory: {label}")
     if not is_owner_private(metadata):
-        raise PrivatePathError(f"private directory is not owner-private: {label}")
+        detail = mode_repair_hint(label) if metadata.st_uid == os.getuid() else str(label)
+        raise PrivatePathError(f"private directory is not owner-private: {detail}")

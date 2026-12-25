@@ -14,9 +14,12 @@ from dataclasses import dataclass
 from hashlib import sha256
 from typing import Any
 
-from notewitness.lessons.lesson_projection_events import is_accepted_record
-from notewitness.lessons.review_rules import reviewed_record_ids
-from notewitness.projects.store import ProjectStore
+from notewitness.lessons.review_rules import review_decisions
+from notewitness.projects.store import (
+    REVIEW_RESERVE_BYTES,
+    ProjectNearlyFullError,
+    ProjectStore,
+)
 
 
 _GENERATOR_ID = "generator:local-lesson-digest-v1"
@@ -40,6 +43,7 @@ class PedagogicalDigestResult:
 
     relation_ids: tuple[str, ...]
     project_sha256: str
+    skipped_reason: str | None = None
 
 
 def suggest_practice_relations(project_root: str) -> PedagogicalDigestResult:
@@ -58,22 +62,12 @@ def suggest_practice_relations(project_root: str) -> PedagogicalDigestResult:
         existing_ids = {
             item.get("id") for item in payload.get("relations", []) if isinstance(item, dict)
         }
-        # Same rule as the lesson projection: accepted copies and reject revisions close a suggestion.
-        reviewed = reviewed_record_ids(
-            (item for item in payload.get("revisions", []) if isinstance(item, Mapping)), "reject"
-        ) | {
-            str(body["source_suggestion_id"])
-            for event in events
-            if isinstance(event, Mapping)
-            and is_accepted_record(event)
-            and isinstance((body := event.get("body")), Mapping)
-            and isinstance(body.get("source_suggestion_id"), str)
-        }
+        decisions = review_decisions(payload)
         candidates = [
             event
             for event in events
             if isinstance(event, dict)
-            and event.get("id") not in reviewed
+            and not decisions.is_decided(str(event.get("id")))
             and _is_explicit_instruction(event)
         ]
         if not candidates:
@@ -106,7 +100,13 @@ def suggest_practice_relations(project_root: str) -> PedagogicalDigestResult:
             appended.append(relation_id)
             existing_ids.add(relation_id)
 
-    snapshot = ProjectStore(project_root).mutate(append)
+    store = ProjectStore(project_root)
+    try:
+        snapshot = store.mutate(append, reserve_bytes=REVIEW_RESERVE_BYTES)
+    except ProjectNearlyFullError as exc:
+        return PedagogicalDigestResult(
+            (), store.load().sha256, f"No practice suggestions: {exc}"
+        )
     return PedagogicalDigestResult(tuple(appended), snapshot.sha256)
 
 

@@ -1,7 +1,7 @@
 const DEFAULTS = Object.freeze({
   minHz: 55,
   maxHz: 1600,
-  rmsThreshold: 0.01,
+  rmsThreshold: 0.016,
   yinThreshold: 0.16,
 });
 
@@ -9,7 +9,7 @@ export function estimatePitch(samples, sampleRate, options = {}) {
   if (!validInput(samples, sampleRate)) return null;
   const settings = { ...DEFAULTS, ...options };
   if (!validSettings(samples, settings)) return null;
-  const values = removeMeanAndWindow(samples);
+  const values = withoutMean(samples);
   const rms = rootMeanSquare(values);
   if (rms < settings.rmsThreshold) return null;
   const { minimumTau, maximumTau } = periodBounds(values.length, sampleRate, settings);
@@ -40,17 +40,12 @@ function periodBounds(sampleCount, sampleRate, settings) {
   };
 }
 
-function removeMeanAndWindow(samples) {
+/** No window here: tapering the ends makes low notes read up to 26 cents sharp. */
+function withoutMean(samples) {
   let mean = 0;
   for (const sample of samples) mean += sample;
   mean /= samples.length;
-  const values = new Float32Array(samples.length);
-  const denominator = Math.max(1, samples.length - 1);
-  for (let index = 0; index < samples.length; index += 1) {
-    const window = 0.5 - 0.5 * Math.cos(2 * Math.PI * index / denominator);
-    values[index] = (samples[index] - mean) * window;
-  }
-  return values;
+  return Float32Array.from(samples, (sample) => sample - mean);
 }
 
 function rootMeanSquare(values) {

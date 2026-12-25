@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from http.client import HTTPException
 import json
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -127,7 +128,7 @@ def _openai_response(opener: Any, request: Request) -> tuple[int, str, bytes]:
         raise TransportFailure("OpenAI request could not reach the endpoint.") from None
     except (ValueError, UnicodeError):
         raise TransportFailure("OpenAI request headers are invalid.") from None
-    except OSError:
+    except (HTTPException, OSError):
         raise TransportFailure("OpenAI request failed at the transport layer.") from None
 
 
@@ -147,7 +148,7 @@ def _validated_json_response(
         raise TransportFailure("OpenAI response did not use application/json.")
     try:
         decoded = json.loads(raw)
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    except (ValueError, RecursionError):
         raise TransportFailure("OpenAI response was not valid JSON.") from None
     if not isinstance(decoded, dict):
         raise TransportFailure("OpenAI response JSON must be an object.")

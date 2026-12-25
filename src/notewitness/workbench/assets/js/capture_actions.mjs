@@ -1,66 +1,198 @@
-import { encodeId, humanActor } from "/assets/ui/value_utils.mjs";
+/** Importing files and recording with the microphone. A take is kept until the server has it. */
+
+import { sourceName, encodeId, humanActor } from "/assets/ui/value_utils.mjs";
 import { formatTime } from "/assets/ui/timeline_utils.mjs";
 
 const MAX_CAPTURE_BYTES = 512 * 1024 * 1024;
 const MAX_CAPTURE_MILLISECONDS = 2 * 60 * 60 * 1000;
+// Stop early enough that the finished take is inside the limit the server checks.
+const STOP_AFTER_MILLISECONDS = MAX_CAPTURE_MILLISECONDS - 5000;
+/** Voice processing in the browser would cut held notes and level out dynamics. */
+export const MUSIC_INPUT = { audio: { autoGainControl: false, echoCancellation: false, noiseSuppression: false } };
 
 export function createCaptureActions(c) {
+  const { app, state } = c;
+
   async function importMedia(file) {
-    if (!file || c.state.importing) return;
-    c.state.importing = true; c.renderPreservingPlayback();
-    c.setNotice(`Importing ${file.name || "recording"} into the private project…`, "info");
+    if (!file || state.importing) return;
+    const place = () => [
+      state.activeSourceId, state.activeReviewId, state.activePanel, state.query, state.data?.project?.sha256,
+    ].join("\n");
+    const before = place();
+    state.importing = true;
+    c.render();
+    c.setNotice(`Importing ${file.name || "the recording"}. Large files take a while.`);
     try {
-      const result = await c.request("/api/imports", { method: "POST", headers: { ...c.actionHeaders(file.type || "application/octet-stream"), "X-Media-Name": encodeId(file.name || "lesson-recording") }, body: file });
-      c.state.activeSourceId = result.source_id; await c.load({ quiet: true });
-      c.setNotice("Recording imported locally. It is ready for playback and configured processing.", "success");
-    } catch (error) { c.setNotice(`Recording could not be imported: ${error.message}`, "error"); }
-    finally { c.state.importing = false; c.renderPreservingPlayback(); }
+      const result = await c.request("/api/imports", {
+        method: "POST",
+        headers: {
+          ...c.actionHeaders(file.type || "application/octet-stream"),
+          "X-Media-Name": encodeId(file.name || "lesson-recording"),
+        },
+        body: file,
+      });
+      state.importing = false;
+      // Leave the person where they are if they went on working during a long import.
+      const open = !state.dialog && state.media.paused && place() === before;
+      await c.load({ quiet: true });
+      if (open) c.switchSource(result.source_id);
+      c.setNotice(open ? "Recording imported." : `Recording imported. Choose “${sourceName(state, result.source_id)}” at the top to open it.`, "success");
+    } catch (error) {
+      state.importing = false;
+      if (error.status === 401) c.sessionLost(error);
+      else {
+        c.render();
+        c.setNotice(`The recording was not imported: ${error.message}`, "error");
+      }
+    }
   }
 
-  async function toggleRecording() {
-    if (c.state.recorder?.state === "recording") { c.state.captureState = "saving"; c.state.recorder.stop(); refreshRecordingUI(); return; }
+  function setCapture(captureState) {
+    state.captureState = captureState;
+    c.refreshRecorder();
+  }
+
+  function toggleRecording() {
+    if (state.captureState === "recording") state.take.recorder.stop();
+    else if (state.captureState === "idle") return startRecording();
+    return undefined;
+  }
+
+  async function startRecording() {
+    const author = humanActor(state);
+    if (!author) return;
+    setCapture("starting");
     let stream = null;
     try {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      if (c.state.recorder?.state === "recording") { stream.getTracks().forEach((track) => track.stop()); return; } // a concurrent start already won
-      Object.assign(c.state, { chunks: [], captureBytes: 0, captureStartedAt: Date.now(), captureTooLarge: false, captureDiscarded: false, captureState: "recording" });
-      c.state.recorder = new MediaRecorder(stream);
-      c.state.recorder.ondataavailable = (event) => {
-        if (!event.data.size) return;
-        c.state.captureBytes += event.data.size;
-        if (c.state.captureBytes > MAX_CAPTURE_BYTES) { c.state.captureTooLarge = true; if (c.state.recorder.state === "recording") c.state.recorder.stop(); return; }
-        c.state.chunks.push(event.data);
+      stream = await navigator.mediaDevices.getUserMedia(MUSIC_INPUT);
+      const recorder = new MediaRecorder(stream);
+      const take = {
+        authorId: author.id, recorder, stream, chunks: [], bytes: 0, blob: null, durationMs: 0,
+        startedAt: new Date(), started: performance.now(), stopped: "", error: "", timers: [],
       };
-      c.state.recorder.onstop = uploadCapture; c.state.recorder.start(1000);
-      c.state.captureTimeout = window.setTimeout(() => { if (c.state.recorder?.state === "recording") c.state.recorder.stop(); }, MAX_CAPTURE_MILLISECONDS);
-      c.state.captureInterval = window.setInterval(refreshRecordingUI, 250); refreshRecordingUI();
-    } catch (error) { stream?.getTracks().forEach((track) => track.stop()); c.state.captureState = "idle"; c.setNotice(`Recording is unavailable: ${error.message}`, "error"); }
+      recorder.ondataavailable = (event) => keepChunk(take, event.data);
+      recorder.onstop = () => finishTake(take);
+      recorder.start(1000);
+      take.timers = [
+        window.setTimeout(() => stopEarly(take, "Recording stopped at the two-hour limit."), STOP_AFTER_MILLISECONDS),
+        window.setInterval(() => showDuration(take), 250),
+      ];
+      state.take = take;
+      setCapture("recording");
+    } catch (error) {
+      stream?.getTracks().forEach((track) => track.stop());
+      setCapture("idle");
+      c.setNotice(error.name === "NotAllowedError"
+        ? "The microphone is blocked. Allow it for this page in the browser, then record again."
+        : `Recording did not start: ${error.message}`, "error");
+    }
   }
 
-  function cancelRecording() { if (c.state.recorder?.state === "recording") { c.state.captureDiscarded = true; c.state.recorder.stop(); refreshRecordingUI(); } }
-  function refreshRecordingUI() {
-    const recording = c.state.recorder?.state === "recording";
-    const button = c.app.querySelector('[data-action="record"]'); const label = c.app.querySelector("[data-record-label]");
-    const duration = c.app.querySelector("[data-record-duration]"); const discard = c.app.querySelector('[data-action="cancel-recording"]');
-    button?.classList.toggle("is-recording", recording); if (button) button.setAttribute("aria-label", recording ? "Stop and save recording" : "Start local recording");
-    if (label) label.textContent = c.state.captureState === "saving" ? "Saving recording…" : recording ? "Recording locally" : "New local take";
-    if (duration) duration.textContent = recording ? formatTime((Date.now() - c.state.captureStartedAt) / 1000, false) : "Microphone off";
-    if (discard) discard.hidden = !recording;
+  function keepChunk(take, data) {
+    if (!data.size) return;
+    if (take.bytes + data.size > MAX_CAPTURE_BYTES) {
+      stopEarly(take, "Recording stopped at the size limit of 512 MB.");
+      return;
+    }
+    take.bytes += data.size;
+    take.chunks.push(data);
   }
 
-  async function uploadCapture() {
-    window.clearTimeout(c.state.captureTimeout); window.clearInterval(c.state.captureInterval);
-    const recorder = c.state.recorder; const stream = recorder?.stream; const author = humanActor(c.state);
+  function stopEarly(take, message) {
+    if (take.recorder.state !== "recording") return;
+    take.stopped = message;
+    take.recorder.stop();
+  }
+
+  const elapsed = (take) => Math.min(MAX_CAPTURE_MILLISECONDS, Math.round(performance.now() - take.started));
+
+  function showDuration(take) {
+    const label = app.querySelector("[data-record-duration]");
+    if (label) label.textContent = formatTime(elapsed(take) / 1000, false);
+  }
+
+  function finishTake(take) {
+    window.clearTimeout(take.timers[0]);
+    window.clearInterval(take.timers[1]);
+    take.stream.getTracks().forEach((track) => track.stop());
+    if (state.take !== take) return; // discarded
+    take.durationMs = elapsed(take);
+    take.blob = new Blob(take.chunks, { type: take.recorder.mimeType || "audio/webm" });
+    take.chunks = [];
+    if (!take.blob.size) {
+      state.take = null;
+      setCapture("idle");
+      c.setNotice("The microphone sent no sound, so there is nothing to save.", "error");
+      return;
+    }
+    saveTake();
+  }
+
+  async function saveTake() {
+    const { take } = state;
+    if (!take?.blob || state.captureState === "saving") return;
+    setCapture("saving");
+    let result;
     try {
-      if (c.state.captureDiscarded) { c.setNotice("Recording discarded. No project file was created.", "info"); return; }
-      if (c.state.captureTooLarge) throw new Error("Capture exceeded the 512 MiB local limit.");
-      if (!author) throw new Error("The selected reviewer is no longer eligible.");
-      const blob = new Blob(c.state.chunks, { type: recorder?.mimeType || "audio/webm" }); if (!blob.size) throw new Error("The microphone returned an empty recording.");
-      c.state.captureState = "saving";
-      const result = await c.request("/api/captures", { method: "POST", headers: { ...c.actionHeaders(blob.type), "X-Capture-Author": author.id, "X-Capture-Duration-Ms": String(Math.max(0, Date.now() - c.state.captureStartedAt)), "X-Capture-Name": encodeURIComponent(`Local take ${new Date(c.state.captureStartedAt).toLocaleTimeString()}`), "X-Capture-Started-At": new Date(c.state.captureStartedAt).toISOString() }, body: blob });
-      c.state.activeSourceId = result.source_id; await c.load({ quiet: true }); c.setNotice("Local take saved and selected as the active source.", "success");
-    } catch (error) { c.setNotice(`Recording could not be saved: ${error.message}`, "error"); }
-    finally { stream?.getTracks().forEach((track) => track.stop()); Object.assign(c.state, { recorder: null, chunks: [], captureState: "idle" }); refreshRecordingUI(); }
+      result = await c.request("/api/captures", {
+        method: "POST",
+        headers: {
+          ...c.actionHeaders(take.blob.type),
+          "X-Capture-Author": take.authorId,
+          "X-Capture-Duration-Ms": String(take.durationMs),
+          "X-Capture-Name": encodeURIComponent(`Take ${take.startedAt.toLocaleString()}`),
+          "X-Capture-Started-At": take.startedAt.toISOString(),
+        },
+        body: take.blob,
+      });
+    } catch (error) {
+      take.error = error.status === 401 ? "The workbench was restarted." : error.message;
+      setCapture("failed");
+      c.setNotice(`Your recording is not saved yet: ${take.error} It is still in this tab. Save it again or download it.`, "error");
+      return;
+    }
+    state.take = null;
+    setCapture("idle");
+    try {
+      await c.load({ quiet: true });
+      if (!state.dialog) c.switchSource(result.source_id);
+      c.setNotice(`${take.stopped ? `${take.stopped} ` : ""}Recording saved.`, "success");
+    } catch (error) {
+      c.setNotice(`Recording saved, but the page could not be updated: ${error.message}`, "warning");
+    }
   }
-  return { importMedia, toggleRecording, cancelRecording, refreshRecordingUI, uploadCapture };
+
+  function downloadTake() {
+    const { take } = state;
+    if (!take?.blob) return;
+    const link = document.createElement("a");
+    const extension = take.blob.type.includes("mp4") ? "m4a" : take.blob.type.includes("ogg") ? "ogg" : "webm";
+    link.href = URL.createObjectURL(take.blob);
+    link.download = `recording-${take.startedAt.toISOString().slice(0, 19).replaceAll(":", "-")}.${extension}`;
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(link.href), 60_000);
+  }
+
+  function askToDiscardTake() {
+    if (state.take) c.openDialog({ mode: "discard-take", values: {} });
+  }
+
+  function discardTake() {
+    const { take } = state;
+    c.closeDialog();
+    if (!take || state.captureState === "saving") return;
+    state.take = null;
+    setCapture("idle");
+    if (take.recorder.state === "recording") take.recorder.stop();
+    c.setNotice("Recording discarded.");
+  }
+
+  return {
+    importMedia,
+    toggleRecording,
+    saveTake,
+    downloadTake,
+    askToDiscardTake,
+    discardTake,
+  };
 }

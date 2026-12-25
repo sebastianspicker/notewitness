@@ -77,6 +77,7 @@ class FullTranscriptEntry:
     generator_id: str
     rights_id: str
     confidence: Mapping[str, Any]
+    source_suggestion_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -22,6 +22,7 @@ from notewitness.analysis.local_tools.contracts import (
     LocalToolResult,
     LocalToolTimeout,
 )
+from notewitness.analysis.local_tools.policy import cpu_seconds_for
 
 
 if TYPE_CHECKING:
@@ -40,6 +41,7 @@ def execute_bounded(
     network_isolated: bool,
     cancellation_requested: Callable[[], bool] | None,
     popen_factory: Callable[..., subprocess.Popen[bytes]],
+    max_stdout_bytes: int = MAX_TOOL_OUTPUT_BYTES,
 ) -> LocalToolResult:
     """Spawn an approved command and enforce its complete process lifecycle."""
 
@@ -82,6 +84,7 @@ def execute_bounded(
                 timeout_seconds=timeout_seconds,
                 started=started,
                 cancellation_requested=cancellation_requested,
+                max_stdout_bytes=max_stdout_bytes,
             )
             return_code = process.wait(timeout=1)
         except BaseException:
@@ -93,6 +96,11 @@ def execute_bounded(
             )
         stdout = stdout_raw.decode("utf-8", errors="replace")
         stderr = stderr_raw.decode("utf-8", errors="replace")
+        if return_code == -signal.SIGXCPU:
+            raise LocalToolTimeout(
+                f"Local tool {tool.name!r} used up its {cpu_seconds_for(timeout_seconds)} "
+                "seconds of CPU time. Use fewer threads or a longer timeout."
+            )
         if return_code != 0:
             raise LocalToolFailure(
                 tool.name, return_code, stdout=stdout, stderr=stderr, stdout_bytes=stdout_raw
@@ -117,6 +125,7 @@ def communicate_bounded(
     timeout_seconds: int,
     started: float,
     cancellation_requested: Callable[[], bool] | None,
+    max_stdout_bytes: int = MAX_TOOL_OUTPUT_BYTES,
 ) -> tuple[bytes, bytes]:
     if process.stdout is None or process.stderr is None:
         terminate_process_group(process)
@@ -150,6 +159,7 @@ def communicate_bounded(
                     next_cancellation_probe=next_cancellation_probe,
                     cancellation_requested=cancellation_requested,
                 ),
+                max_stdout_bytes,
             )
         if cancellation_requested is not None and cancellation_requested():
             terminate_process_group(process)
@@ -208,6 +218,7 @@ def drain_output_or_wait(
     selector: selectors.BaseSelector,
     streams: dict[int, tuple[str, bytearray]],
     wait_seconds: float,
+    max_stdout_bytes: int = MAX_TOOL_OUTPUT_BYTES,
 ) -> None:
     if not selector.get_map():
         with contextlib.suppress(subprocess.TimeoutExpired):
@@ -220,17 +231,20 @@ def drain_output_or_wait(
             selector.unregister(key.fd)
             continue
         buffer.extend(chunk)
-        if len(buffer) > MAX_TOOL_OUTPUT_BYTES:
+        limit = max_stdout_bytes if stream_name == "stdout" else MAX_TOOL_OUTPUT_BYTES
+        if len(buffer) > limit:
             terminate_process_group(process)
             raise LocalToolOutputLimit(
-                f"Local tool {stream_name} exceeded {MAX_TOOL_OUTPUT_BYTES} bytes."
+                f"Local tool {stream_name} exceeded {limit} bytes."
             )
 
 
 def terminate_process_group(process: subprocess.Popen[bytes]) -> None:
     try:
         os.killpg(process.pid, signal.SIGTERM)
-    except ProcessLookupError:
+    except (PermissionError, ProcessLookupError):
+        # macOS answers EPERM when only an unreaped, exiting process is left.
+        _reap_exiting(process)
         return
     try:
         process.wait(timeout=5)
@@ -239,9 +253,16 @@ def terminate_process_group(process: subprocess.Popen[bytes]) -> None:
         pass
     try:
         os.killpg(process.pid, signal.SIGKILL)
-    except ProcessLookupError:
+    except (PermissionError, ProcessLookupError):
+        _reap_exiting(process)
         return
     process.wait(timeout=5)
+
+
+def _reap_exiting(process: subprocess.Popen[bytes]) -> None:
+    if process.poll() is None:
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            process.wait(timeout=1)
 
 
 def terminate_remaining_process_group(group_id: int) -> bool:

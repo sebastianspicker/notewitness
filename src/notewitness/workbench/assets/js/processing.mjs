@@ -1,98 +1,95 @@
-/** Local processing job queue: poll, enqueue, cancel, retry. */
+/** Local processing runs: start, cancel, retry, and follow their progress. */
 
-import {
-  ACTIVE_JOB_STATES,
-  list,
-} from "/assets/ui/value_utils.mjs";
-import {
-  processingTerminalTransition,
-} from "/assets/ui/processing.mjs";
+import { ACTIVE_JOB_STATES, list } from "/assets/ui/value_utils.mjs";
+import { processingTerminalTransition } from "/assets/ui/processing.mjs";
 
-const JOB_POLL_MILLISECONDS = 2000;
+const POLL_MILLISECONDS = 2000;
+const SLOWEST_POLL_MILLISECONDS = 30_000;
 
-/**
- * @param {object} c Controller context (state, app, request, actionHeaders, …).
- */
+const TRANSITIONS = new Map([
+  ["completed", ["Processing finished. New suggestions are ready to review.", "success"]],
+  ["partial", ["Processing stopped, but part of the results is saved. You can review it, or resume the run under Tools.", "warning"]],
+  ["failed", ["Processing did not work. The reason is listed under Tools.", "error"]],
+]);
+
 export function createProcessing(c) {
-  let polling = false;
+  const { app, state } = c;
+  let timer = 0;
+  let failures = 0;
+
+  const running = () => list(state.processing?.jobs).some((job) => ACTIVE_JOB_STATES.includes(job.state));
+
   async function enqueueJob() {
-    const selector = c.app.querySelector("[data-run-kind]");
-    const kind = selector?.value;
-    if (!kind || !c.state.activeSourceId) return;
-    const saved = await c.runMutation("enqueue-job", "Queueing local processing", async () => {
-      const queued = await c.request("/api/jobs", {
-        method: "POST",
-        headers: c.actionHeaders(),
-        body: JSON.stringify({ kind, source_id: c.state.activeSourceId }),
-      });
-      const current = list(c.state.processing?.jobs).filter((job) => job.job_id !== queued.job_id);
-      c.state.processing = { ...(c.state.processing || {}), jobs: [queued, ...current] };
-      c.refreshProcessing();
-      await pollJobs({ rethrowErrors: true });
+    const kind = app.querySelector("[data-run-kind]")?.value;
+    const sourceId = state.activeSourceId;
+    if (!kind || !sourceId) return;
+    const saved = await c.runMutation("enqueue-job", "Starting", async () => {
+      await c.post("/api/jobs", { kind, source_id: sourceId });
+      await refreshJobs();
     });
-    if (saved) {
-      c.setNotice("Local processing queued. You can keep reviewing while it runs.", "success");
+    if (saved) c.setNotice("Processing started. You can go on working.", "success");
+  }
+
+  async function jobAction(jobId, name) {
+    const cancelling = name === "cancel";
+    const saved = await c.runMutation(`${name}-${jobId}`, cancelling ? "Cancelling" : "Starting again", async () => {
+      await c.post(`/api/jobs/${encodeURIComponent(jobId)}/${name}`);
+      await refreshJobs();
+    });
+    if (saved) c.setNotice(cancelling ? "The run is being cancelled." : "Processing continues.", "success");
+  }
+
+  async function refreshJobs() {
+    const previous = state.processing;
+    state.processing = { runtime: {}, jobs: [], error: "", ...await c.request("/api/jobs") };
+    failures = 0;
+    const transition = processingTerminalTransition(previous?.jobs, state.processing.jobs);
+    if (transition === "completed" || transition === "partial" || hasNewResults(previous?.jobs, state.processing.jobs)) {
+      try {
+        await c.load({ quiet: true, skipProcessing: true });
+      } catch (error) {
+        // Forget what was seen, so that the next poll notices the change again.
+        state.processing = { ...state.processing, jobs: list(previous?.jobs) };
+        throw error;
+      }
+    }
+    else if (JSON.stringify(previous) !== JSON.stringify(state.processing)) c.refreshProcessing();
+    if (transition) c.setNotice(...TRANSITIONS.get(transition));
+    startJobPolling();
+  }
+
+  /** A run saves each finished step, and the project has changed with it. */
+  function hasNewResults(before, after) {
+    const known = new Map(list(before).map((job) => [job.job_id, list(job.completed_steps).length]));
+    return list(after).some((job) => known.has(job.job_id) && list(job.completed_steps).length > known.get(job.job_id));
+  }
+
+  /** Keeps asking after an error, less often each time, so that a finished run is never missed. */
+  async function poll() {
+    timer = 0;
+    try {
+      await refreshJobs();
+    } catch (error) {
+      if (error.status === 401) {
+        c.sessionLost(error);
+        return;
+      }
+      failures += 1;
+      state.processing = { ...state.processing, error: `The status is not up to date: ${error.message}` };
+      c.refreshProcessing();
       startJobPolling();
     }
   }
 
-  async function jobAction(jobId, actionName) {
-    const saved = await c.runMutation(`${actionName}-${jobId}`, `${actionName === "cancel" ? "Cancelling" : "Retrying"} local processing`, async () => {
-      await c.request(`/api/jobs/${encodeURIComponent(jobId)}/${actionName}`, {
-        method: "POST", headers: c.actionHeaders(), body: JSON.stringify({}),
-      });
-      await pollJobs({ rethrowErrors: true });
-    });
-    if (saved) {
-      c.setNotice(actionName === "cancel" ? "Cancellation requested." : "Processing queued for a safe retry.", "success");
-      if (actionName === "retry") startJobPolling();
-    }
-  }
-
-  async function pollJobs({ rethrowErrors = false } = {}) {
-    if (!c.state.data || polling) return;
-    polling = true;
-    try {
-      const previous = list(c.state.processing?.jobs);
-      const processing = await c.request("/api/jobs");
-      c.state.processing = processing || { runtime: {}, jobs: [] };
-      const transition = processingTerminalTransition(previous, c.state.processing.jobs);
-      if (transition) {
-        await c.load({ preservePlayback: true, quiet: true, skipProcessing: true });
-        c.setNotice(
-          transition === "completed"
-            ? "Local processing finished. New machine evidence is ready for review."
-            : "Processing stopped after saving part of the evidence. Review it now or resume the remaining stages.",
-          transition === "completed" ? "success" : "warning",
-        );
-      } else c.refreshProcessing();
-      if (!list(c.state.processing.jobs).some((job) => ACTIVE_JOB_STATES.includes(job.state))) {
-        stopJobPolling();
-      }
-    } catch (error) {
-      stopJobPolling();
-      c.setNotice(`Processing status is unavailable: ${error.message}`, "error");
-      if (rethrowErrors) throw error;
-    } finally {
-      polling = false;
-    }
-  }
-
   function startJobPolling() {
-    if (c.state.jobPoll) return;
-    c.state.jobPoll = window.setInterval(pollJobs, JOB_POLL_MILLISECONDS);
+    if (timer || (!running() && !failures)) return;
+    timer = window.setTimeout(poll, Math.min(SLOWEST_POLL_MILLISECONDS, POLL_MILLISECONDS * 2 ** failures));
   }
 
   function stopJobPolling() {
-    window.clearInterval(c.state.jobPoll);
-    c.state.jobPoll = 0;
+    window.clearTimeout(timer);
+    timer = 0;
   }
 
-  return {
-    enqueueJob,
-    jobAction,
-    pollJobs,
-    startJobPolling,
-    stopJobPolling,
-  };
+  return { enqueueJob, jobAction, startJobPolling, stopJobPolling };
 }

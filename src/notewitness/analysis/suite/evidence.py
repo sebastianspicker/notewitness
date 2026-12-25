@@ -337,15 +337,14 @@ def _project_hypothesis(
 
 
 def _project_activity_hypothesis(hypothesis: ActivityHypothesis) -> _ProjectedHypothesis:
-    if hypothesis.kind is None:
-        raise AnalysisEvidenceError("Activity hypotheses require a projected kind.")
-    event_type = hypothesis.kind.value
+    kind = None if hypothesis.kind is None else hypothesis.kind.value
+    event_type = kind or "local:unknown_activity"
     if event_type == "other_sound":
         event_type = "local:other_sound"
     return (
         event_type,
         "application/vnd.notewitness.activity+json",
-        {"kind": hypothesis.kind.value},
+        {"kind": kind},
         "not_applicable",
         None,
     )

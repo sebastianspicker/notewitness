@@ -120,8 +120,17 @@ def analysis_steps(
     diarization_mode: str,
     exact_speaker_count: int | None,
     detect_overlap: bool,
+    parameters_by_stage: Mapping[AnalysisStage, Mapping[str, object]] | None = None,
+    ffmpeg: LocalTool | None = None,
 ) -> tuple[LocalAnalysisStep, ...]:
-    """Build one adapter step per selected stage with shared settings."""
+    """Build one adapter step per selected stage with shared settings.
+
+    ``parameters_by_stage`` replaces the automatic parameters of the stages it names.
+    """
+
+    overrides = parameters_by_stage or {}
+    if not set(overrides).issubset(stages):
+        raise ValueError("Stage parameters were given for a stage that is not selected.")
 
     settings = LocalAnalysisCLISettings(
         working_directory=ProjectStore(project_root).root,
@@ -132,15 +141,20 @@ def analysis_steps(
         timeout_seconds=timeout_seconds,
         score=score,
         score_license=score_license,
+        ffmpeg=ffmpeg,
     )
     steps: list[LocalAnalysisStep] = []
     for stage in stages:
-        parameters = stage_parameters(
-            stage,
-            diarization_mode=diarization_mode,
-            exact_speaker_count=exact_speaker_count,
-            detect_overlap=detect_overlap,
-            score_id=score_id,
+        parameters = (
+            dict(overrides[stage])
+            if stage in overrides
+            else stage_parameters(
+                stage,
+                diarization_mode=diarization_mode,
+                exact_speaker_count=exact_speaker_count,
+                detect_overlap=detect_overlap,
+                score_id=score_id,
+            )
         )
         steps.append(
             LocalAnalysisStep(
@@ -237,10 +251,12 @@ def run_resumable_analysis(
 
     job_id = job_id or f"job:analysis-{uuid4().hex}"
     worker_id = worker_id or f"worker:analysis-{os.getpid()}"
+    ffmpeg = steps[0].adapter.settings.ffmpeg
     adapter_fingerprint = _json_sha256({
         "adapter_license": adapter_license,
         "adapter_version": adapter_version,
         "executable": _tool_identity_payload(steps[0].adapter.tool),
+        "ffmpeg": _tool_identity_payload(ffmpeg) if ffmpeg is not None else None,
         "stages": [step.adapter.stage.value for step in steps],
     })
     runtime_fingerprint_sha256 = runtime_fingerprint()
@@ -292,11 +308,13 @@ def run_resumable_analysis(
     current = _require_job(finished or job_store.get(job_id))
     output = durable_job_output(current, project_root)
     output["event_ids"] = resumable_event_ids(project_root, job_id)
-    output["speaker_alignment_relation_ids"] = (
-        list(align_speech_to_anonymous_speakers(project_root).relation_ids)
+    alignment = (
+        align_speech_to_anonymous_speakers(project_root)
         if current.state.value == "completed"
-        else []
+        else None
     )
+    output["speaker_alignment_relation_ids"] = list(alignment.relation_ids) if alignment else []
+    output["speaker_alignment_skipped"] = alignment.skipped_reason if alignment else None
     return ResumableAnalysisRun(current, output)
 
 
@@ -337,6 +355,7 @@ def durable_job_output(job: DurableJob, root: Path) -> dict[str, Any]:
             job.checkpoint_stage.value if job.checkpoint_stage is not None else None
         ),
         "completed_span_count": job.completed_span_count,
+        "failure_reason": job.failure_reason,
         "job_id": job.spec.job_id,
         "network_used": False,
         "project": str(root),

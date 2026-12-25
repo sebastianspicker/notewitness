@@ -1,25 +1,30 @@
-import { escapeHTML, list } from "/assets/ui/value_utils.mjs";
-import { formatTime, hasMusicalTime, musicalTimeAt } from "/assets/ui/timeline_utils.mjs";
+import { escapeHTML, humanActors } from "/assets/ui/value_utils.mjs";
 
-export function renderActorAttributionOptionsHTML(state, selectedId, requireChoice) {
-  let optionsHTML = requireChoice
-    ? '<option value="" selected disabled>Choose project actor…</option>' : "";
-  for (const actor of list(state.data?.actors).filter((item) => item.id)) {
-    const selected = !requireChoice && actor.id === selectedId ? "selected" : "";
-    const label = actor.instrument_role ? `${actor.role} · ${actor.instrument_role}` : actor.role;
-    optionsHTML += `<option value="${escapeHTML(actor.id)}" ${selected}>${escapeHTML(label)}</option>`;
-  }
-  return optionsHTML;
+/** People of the project, plus the unnamed actor the software used, as "Not known". */
+export function renderActorAttributionOptionsHTML(state, selectedId, suggestedId) {
+  const placeholder = `<option value="" disabled ${selectedId ? "" : "selected"}>Choose…</option>`;
+  const people = humanActors(state).map((actor) => [
+    actor.id, actor.instrument_role ? `${actor.role}, ${actor.instrument_role}` : actor.role,
+  ]);
+  if (suggestedId && !people.some(([id]) => id === suggestedId)) people.push([suggestedId, "Not known"]);
+  return placeholder + people.map(([id, label]) => {
+    return `<option value="${escapeHTML(id)}" ${id === selectedId ? "selected" : ""}>${escapeHTML(label)}</option>`;
+  }).join("");
+}
+
+/** Review state as a shape: empty brackets, solid block, struck line. */
+export function renderSigil(tone) {
+  return `<span class="sigil sigil-${tone}" aria-hidden="true"></span>`;
 }
 
 export function renderConfidence(confidence) {
   if (!confidence || typeof confidence !== "object") return "confidence not reported";
   if (confidence.kind === "not_applicable") return "confidence not applicable";
   const score = [confidence.value, confidence.score, confidence.probability].find(
-    (value) => Number.isFinite(Number(value)),
+    (value) => typeof value === "number" && Number.isFinite(value),
   );
   return score === undefined ? escapeHTML(confidence.kind || "confidence reported")
-    : `${Math.round(Number(score) * (Number(score) <= 1 ? 100 : 1))}% confidence`;
+    : `${Math.round(score * (score <= 1 ? 100 : 1))}% confidence`;
 }
 
 export function renderPairs(pairs) {
@@ -39,7 +44,7 @@ const STATUS_LABELS = new Map([
   ["rejected", "Rejected"],
 ]);
 
-/** Plain-language review state; machine output is "pencilled", human output "inked". */
+/** Plain-language review state. */
 export function statusLabel(status) {
   const value = String(status || "");
   return STATUS_LABELS.get(value) || value.replaceAll("_", " ") || "Unknown state";
@@ -63,13 +68,4 @@ export function relationText(label, type) {
   const prefixes = [String(type || ""), String(type || "").replaceAll("_", " ")].filter(Boolean);
   const prefix = prefixes.find((value) => text.toLowerCase().startsWith(`${value.toLowerCase()}: `));
   return prefix ? text.slice(prefix.length + 2) : text;
-}
-
-export function renderDualClocks(state, seconds = 0) {
-  if (!hasMusicalTime(state)) return "";
-  const musical = musicalTimeAt(state, seconds) || "unmetered";
-  return `<div class="dual-clocks clocks" data-dual-clocks aria-label="Physical and musical time">
-    <span class="clock-physical">Physical <b data-clock-physical>${formatTime(seconds)}</b></span>
-    <span class="clock-musical">Musical <b data-clock-musical>${escapeHTML(musical)}</b></span>
-  </div>`;
 }

@@ -27,6 +27,7 @@ from notewitness.lessons.music_export import (
     MusicExportFormat,
     SymbolicMusicExportService,
 )
+from notewitness.lessons.review_rules import EvidenceLayer
 from notewitness.lessons.transcript_review import (
     TranscriptReviewDecision,
     accept_transcript_events,
@@ -90,6 +91,7 @@ def transcribe_local(args: argparse.Namespace) -> int:
         "network_used": False, "project_sha256": result.project_sha256,
         "run_id": result.run_id, "segment_count": result.segment_count,
         "speaker_alignment_relation_ids": list(speaker_alignment.relation_ids),
+        "speaker_alignment_skipped": speaker_alignment.skipped_reason,
         "word_count": result.word_count,
     })
     return 0
@@ -104,6 +106,7 @@ def integrate_run(args: argparse.Namespace) -> int:
         "kind": result.kind, "network_used": False, "project_sha256": result.project_sha256,
         "run_id": result.run_id,
         "speaker_alignment_relation_ids": list(speaker_alignment.relation_ids),
+        "speaker_alignment_skipped": speaker_alignment.skipped_reason,
         "target_ids": list(result.target_ids),
     })
     return 0
@@ -115,6 +118,11 @@ def export_music(args: argparse.Namespace) -> int:
         export_format=MusicExportFormat(args.format), filename=args.filename,
         rights_authorized=args.authorize_local_export,
         loss_preview_acknowledged=args.acknowledge_export_losses, source_id=args.source_id,
+        evidence_layer=(
+            EvidenceLayer.INCLUDE_MACHINE_SUGGESTIONS
+            if args.include_suggestions
+            else EvidenceLayer.ACCEPTED_ONLY
+        ),
     )
     print_json({
         "checksum_sha256": result.checksum_sha256,

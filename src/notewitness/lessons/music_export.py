@@ -10,8 +10,10 @@ import math
 from pathlib import Path
 from typing import Any
 
+from notewitness.core.evidence.decisions import ReviewDecisions, is_accepted_annotation
 from notewitness.core.exports import LossSeverity, ProjectionLoss
 from notewitness.lessons.music_export_renderers import (
+    MIDI_CHANNELS,
     MusicExportError,
 )
 from notewitness.lessons.music_export_renderers import (
@@ -21,9 +23,12 @@ from notewitness.lessons.music_export_renderers import (
     midi_bytes as _midi_bytes,
 )
 from notewitness.lessons.music_export_renderers import (
+    midi_groups as _midi_groups,
+)
+from notewitness.lessons.music_export_renderers import (
     overlapping_same_pitch_ids as _overlapping_same_pitch_ids,
 )
-from notewitness.lessons.review_rules import reviewed_record_ids
+from notewitness.lessons.review_rules import EvidenceLayer, review_decisions
 from notewitness.projects.artifacts import write_new_private_bytes
 from notewitness.projects.store import ProjectStore
 
@@ -115,12 +120,15 @@ class SymbolicMusicExportService:
         rights_authorized: bool,
         loss_preview_acknowledged: bool,
         source_id: str | None = None,
+        evidence_layer: EvidenceLayer | str = EvidenceLayer.ACCEPTED_ONLY,
     ) -> MusicExportPreflight:
         format_value = _coerce_format(export_format)
         destination = _destination(self._store.ensure_private_directory("exports"), filename, format_value)
         payload = self._store.load().payload
         selected_source_id = _source_filter(payload, source_id)
-        notes = _extract_notes(payload, selected_source_id)
+        notes = _extract_notes(
+            payload, selected_source_id, _coerce_layer(evidence_layer)
+        )
         source_ids = tuple(sorted({note.source_id for note in notes}))
         if format_value is MusicExportFormat.MIDI and len(source_ids) > 1:
             raise MusicExportError(
@@ -147,6 +155,7 @@ class SymbolicMusicExportService:
         rights_authorized: bool,
         loss_preview_acknowledged: bool,
         source_id: str | None = None,
+        evidence_layer: EvidenceLayer | str = EvidenceLayer.ACCEPTED_ONLY,
     ) -> MusicExportResult:
         preflight = self.preflight(
             export_format=export_format,
@@ -154,13 +163,17 @@ class SymbolicMusicExportService:
             rights_authorized=rights_authorized,
             loss_preview_acknowledged=loss_preview_acknowledged,
             source_id=source_id,
+            evidence_layer=evidence_layer,
         )
         if not preflight.rights_authorized:
             raise MusicExportError("Export requires explicit rights authorization.")
         if not preflight.loss_preview_acknowledged:
             raise MusicExportError("Export requires explicit acknowledgement of projection losses.")
         if not preflight.notes:
-            raise MusicExportError("No reviewable or accepted local:note evidence is available.")
+            raise MusicExportError(
+                "There are no accepted notes to export. Accept notes first, "
+                "or include unreviewed suggestions."
+            )
         contents = (
             _csv_bytes(preflight.notes)
             if preflight.export_format is MusicExportFormat.CSV
@@ -182,6 +195,13 @@ def _coerce_format(value: MusicExportFormat | str) -> MusicExportFormat:
         return MusicExportFormat(value)
     except ValueError as exc:
         raise MusicExportError("Symbolic export format must be 'csv' or 'midi'.") from exc
+
+
+def _coerce_layer(value: EvidenceLayer | str) -> EvidenceLayer:
+    try:
+        return EvidenceLayer(value)
+    except ValueError as exc:
+        raise MusicExportError("The evidence layer for the export is invalid.") from exc
 
 
 def _require_bool(value: bool, label: str) -> bool:
@@ -213,18 +233,16 @@ def _source_filter(payload: Mapping[str, Any], source_id: str | None) -> str | N
 
 
 def _extract_notes(
-    payload: Mapping[str, Any], selected_source_id: str | None
+    payload: Mapping[str, Any], selected_source_id: str | None, layer: EvidenceLayer
 ) -> tuple[SymbolicNote, ...]:
     targets = _targets_by_id(payload)
     events = tuple(item for item in payload.get("events", ()) if isinstance(item, Mapping))
-    accepted_sources = _accepted_note_suggestion_ids(events) | reviewed_record_ids(
-        (item for item in payload.get("revisions", ()) if isinstance(item, Mapping)),
-        "reject",
-    )
+    decisions = review_decisions(payload)
     notes = [
         note
         for event in events
-        for note in _event_notes(event, targets, accepted_sources, selected_source_id)
+        if _is_exportable_note(event, decisions, layer)
+        for note in _event_notes(event, targets, selected_source_id)
     ]
     if len(notes) > MAX_EXPORTED_NOTES:
         raise MusicExportError(f"Symbolic export is limited to {MAX_EXPORTED_NOTES} notes.")
@@ -239,34 +257,11 @@ def _targets_by_id(payload: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
     }
 
 
-def _accepted_note_suggestion_ids(events: Iterable[Mapping[str, Any]]) -> set[str]:
-    return {
-        suggestion_id
-        for event in events
-        if (suggestion_id := _accepted_note_suggestion_id(event)) is not None
-    }
-
-
-def _accepted_note_suggestion_id(event: Mapping[str, Any]) -> str | None:
-    if event.get("type") != "local:note":
-        return None
-    if event.get("review_status") != "human_accepted":
-        return None
-    body = event.get("body")
-    if not isinstance(body, Mapping):
-        return None
-    suggestion_id = body.get("source_suggestion_id")
-    return suggestion_id if isinstance(suggestion_id, str) else None
-
-
 def _event_notes(
     event: Mapping[str, Any],
     targets: Mapping[str, Mapping[str, Any]],
-    accepted_sources: set[str],
     selected_source_id: str | None,
 ) -> tuple[SymbolicNote, ...]:
-    if not _is_exportable_note(event, accepted_sources):
-        return ()
     target_ids = [
         target_id
         for target_id in event.get("target_ids", ())
@@ -290,12 +285,18 @@ def _event_notes(
     )
 
 
-def _is_exportable_note(event: Mapping[str, Any], accepted_sources: set[str]) -> bool:
+def _is_exportable_note(
+    event: Mapping[str, Any], decisions: ReviewDecisions, layer: EvidenceLayer
+) -> bool:
     status = event.get("review_status")
     return (
         event.get("type") == "local:note"
         and status in _EXPORTABLE_STATUSES
-        and not (status == "machine_suggested" and event.get("id") in accepted_sources)
+        and (
+            is_accepted_annotation(event)
+            or (status == "machine_suggested" and layer is not EvidenceLayer.ACCEPTED_ONLY)
+        )
+        and decisions.is_current(str(event.get("id")))
     )
 
 
@@ -499,6 +500,8 @@ def _conditional_losses(
     notes: tuple[SymbolicNote, ...],
 ) -> tuple[tuple[str, str, tuple[str, ...]], ...]:
     return (
+        ("unreviewed", "Unreviewed suggestions are on tracks of their own, named '(unreviewed)'.", _unique_event_ids(note for note in notes if note.review_status == "machine_suggested")),
+        ("midi_channels", "MIDI has 15 usable channels, so some tracks share one and may cut each other off.", _channel_sharing_ids(notes)),
         ("midi_pitch", "Standard MIDI 1.0 note numbers are integers; fractional pitches are rounded.", _fractional_pitch_ids(notes)),
         ("timing", "Standard MIDI timing is quantized to one millisecond in this deterministic projection.", _quantized_timing_ids(notes)),
         ("amplitude", "Provider amplitude is not equivalent to MIDI velocity and is omitted from this projection.", _amplitude_ids(notes)),
@@ -507,6 +510,13 @@ def _conditional_losses(
         ("frequency_hz", "Measured frequencies are kept only as the rounded MIDI note number.", _unique_event_ids(note for note in notes if note.frequency_hz is not None)),
         ("overlapping_same_pitch", "Overlapping notes that round to the same MIDI pitch on one source track are merged to avoid premature note-off playback.", _overlapping_same_pitch_ids(notes)),
     )
+
+
+def _channel_sharing_ids(notes: tuple[SymbolicNote, ...]) -> tuple[str, ...]:
+    groups = _midi_groups(notes)
+    if len(groups) <= len(MIDI_CHANNELS):
+        return ()
+    return _unique_event_ids(note for group in groups.values() for note in group)
 
 
 def _fractional_pitch_ids(notes: tuple[SymbolicNote, ...]) -> tuple[str, ...]:

@@ -1,4 +1,5 @@
 import {
+  chosenActorId,
   encodeId,
   escapeHTML,
   humanActor,
@@ -6,185 +7,177 @@ import {
   itemSource,
   itemTime,
   list,
-  sourceName,
 } from "/assets/ui/value_utils.mjs";
-import {
-  formatTime,
-  sourceDurationSeconds,
-} from "/assets/ui/timeline_utils.mjs";
+import { formatTime } from "/assets/ui/timeline_utils.mjs";
 import {
   renderActorAttributionOptionsHTML,
   renderConfidence,
+  renderSigil,
 } from "/assets/ui/render_utils.mjs";
-import {
-  selectedReviewItem,
-} from "/assets/ui/filter_utils.mjs";
+import { selectedReviewItem } from "/assets/ui/filter_utils.mjs";
 
 export function renderContextInspector(state) {
   const lesson = state.data?.lesson || {};
-  if (state.activePanel === "review") return renderEvidenceInspector(state);
-  if (state.activePanel === "transcript") {
-    return `${renderSourceVerification(state)}${renderIntegrity(state, lesson)}`;
-  }
-  return `${renderAtAGlance(state, lesson)}${renderQuickPractice(state, lesson)}${renderMusicExport(state, lesson)}${renderIntegrity(state, lesson)}`;
+  if (state.activePanel === "review") return renderDecision(state);
+  const music = state.activePanel === "lesson" ? renderMusicExport(state, lesson) : "";
+  return `${renderTranscriptExport(state, lesson)}${music}${renderEvidenceState(lesson)}`;
 }
 
-function renderEvidenceInspector(state) {
+function renderDecision(state) {
   const item = selectedReviewItem(state);
   if (!item) {
-    return `<section class="rail-section evidence-inspector inspector-empty">
-      <p class="side-label">Critical note</p>
-      <h2>Queue clear</h2>
-      <p class="supporting">No machine suggestion is waiting in this view. Every earlier decision stays in the project's revision record.</p>
+    return `<section class="rail-section inspector-empty">
+      <h2>Nothing selected</h2>
+      <p class="supporting">No suggestion is waiting in this view. Earlier decisions stay in the revision record.</p>
     </section>`;
   }
-  const actor = humanActor(state);
+  const blocked = humanActor(state) ? "" : "disabled";
   const eventId = encodeId(item.event_id);
-  const sourceId = itemSource(item);
-  const start = itemTime(item);
-  const end = start + itemDuration(item);
-  const duration = Math.max(sourceDurationSeconds(state, sourceId), end, 0.001);
-  const left = Math.min(100, Math.max(0, start / duration * 100));
-  const width = Math.max(0.8, Math.min(100 - left, itemDuration(item) / duration * 100));
   const canRevise = typeof item.body_value === "string";
-  return `<section class="rail-section evidence-inspector" aria-labelledby="evidence-inspector-title">
-    <p class="side-label">Critical note</p>
-    <h2 id="evidence-inspector-title">Verify before deciding</h2>
+  return `<section class="rail-section evidence-inspector" aria-labelledby="decision-title">
+    <h2 id="decision-title" class="visually-hidden">Selected suggestion</h2>
     <ol class="decision-steps">
-      <li class="decision-step">
-        <p class="step-label"><span class="step-n">1</span>Listen</p>
-        <div class="source-span" role="img" aria-label="Selected evidence spans ${formatTime(start, false)} to ${formatTime(end, false)} of this source">
-          <span class="source-span-range" style="left:${left}%;width:${width}%"></span>
-        </div>
-        <div class="source-span-times"><span>${formatTime(start, false)}</span><span>${formatTime(itemDuration(item), false)} span</span><span>${formatTime(end, false)}</span></div>
-        <button class="time-button source-span-play" data-seek="${start}" data-source="${escapeHTML(sourceId)}">Play the span from <span class="tc">${formatTime(start, false)}</span></button>
-        <p class="supporting source-span-name">${escapeHTML(sourceName(state, sourceId))}</p>
+      <li>${renderListenStep(state, item)}</li>
+      <li class="inspector-claim">
+        <h3 class="step-label">2. Read</h3>
+        <blockquote><span class="marked">${escapeHTML(item.display_text)}</span></blockquote>
+        <p class="supporting">Suggested by software. Not evidence yet.</p>
       </li>
-      <li class="decision-step">
-        <p class="step-label"><span class="step-n">2</span>Read</p>
-        <div class="inspector-claim"><span class="tag suggested"><span class="sigil sigil-suggested" aria-hidden="true"></span>Suggested · not yet evidence</span>
-          <blockquote>${escapeHTML(item.display_text)}</blockquote></div>
-        <dl class="inspector-provenance">
-          <dt>Generator</dt><dd class="token">${escapeHTML(item.generator_id, "Not recorded")}</dd>
-          <dt>Confidence</dt><dd>${renderConfidence(item.confidence)}</dd>
-          <dt>Rights record</dt><dd class="token">${escapeHTML(item.rights_id, "Not recorded")}</dd>
-          <dt>Evidence kind</dt><dd>${escapeHTML(String(item.content_kind || "evidence").replaceAll("_", " "))}</dd>
-        </dl>
-      </li>
-      <li class="decision-step">
-        <p class="step-label"><span class="step-n">3</span>Decide</p>
-        <label class="inspector-attribution">Attribute accepted evidence to
-          <select data-attribution="${eventId}">${renderActorAttributionOptionsHTML(state, item.actor_id, true)}</select>
+      <li>
+        <h3 class="step-label">3. Decide</h3>
+        <label class="field-label">Who is speaking or playing?
+          <select data-attribution="${eventId}">${renderActorAttributionOptionsHTML(state, chosenActorId(state, item), item.actor_id)}</select>
         </label>
         <div class="inspector-actions">
-          <button class="primary-button" data-accept="${eventId}" data-busy-key="review-${eventId}" aria-keyshortcuts="A" ${actor ? "" : "disabled"}>Accept as evidence &amp; next <kbd aria-hidden="true">A</kbd></button>
-          ${canRevise ? `<button class="secondary-button" data-revise="${eventId}" aria-keyshortcuts="R" ${actor ? "" : "disabled"}>Revise before accepting <kbd aria-hidden="true">R</kbd></button>` : ""}
-          <button class="text-button reject-button" data-reject="${eventId}" data-busy-key="review-${eventId}" aria-keyshortcuts="X" ${actor ? "" : "disabled"}>Reject suggestion</button>
+          <button class="primary-button" data-accept="${eventId}" data-busy-key="review-${eventId}" aria-keyshortcuts="A" ${blocked}>Accept as evidence <kbd aria-hidden="true">A</kbd></button>
+          <div class="split-actions">
+            ${canRevise ? `<button class="secondary-button" data-revise="${eventId}" aria-keyshortcuts="R" ${blocked}>Revise <kbd aria-hidden="true">R</kbd></button>` : ""}
+            <button class="secondary-button" data-reject="${eventId}" data-busy-key="review-${eventId}" aria-keyshortcuts="X" ${blocked}>Reject <kbd aria-hidden="true">X</kbd></button>
+          </div>
         </div>
-        ${actor ? "" : '<p class="supporting decision-blocked">Choose who is reviewing before recording a decision.</p>'}
+        ${blocked ? '<p class="supporting decision-blocked">Choose who is reviewing before you decide.</p>' : ""}
       </li>
     </ol>
-    <p class="privacy-note inspector-audit">Each decision is appended to the revision record. The machine's original reading is never overwritten.</p>
-  </section>`;
-}
-
-export function renderSourceVerification(state) {
-  const sourceId = state.activeSourceId;
-  const duration = sourceDurationSeconds(state, sourceId);
-  const name = sourceName(state, sourceId);
-  return `<section class="rail-section source-verification" aria-labelledby="source-verification-title">
-    <p class="side-label">Source verification</p>
-    <h2 id="source-verification-title">${escapeHTML(name, "No source selected")}</h2>
-    ${sourceId ? `<p class="source-span-label">Source span</p>
-      <p class="source-span-times"><span>${formatTime(0, false)}</span><span>${formatTime(duration, false)}</span></p>
-      <button class="time-button source-start" data-seek="0" data-source="${escapeHTML(sourceId)}">Listen from start</button>`
-      : '<p class="supporting">Import or select a local recording to inspect its evidence span.</p>'}
-    <p class="privacy-note">Times are positions in the source. No audio amplitude is inferred here.</p>
-  </section>`;
-}
-
-export function renderAtAGlance(state, lesson) {
-  const summary = lesson.summary || {};
-  const next = list(lesson.practice_plan?.tasks).find((task) => !task.completed);
-  return `<section class="rail-section glance-section">
-    <p class="side-label">Lesson at a glance</p>
-    <p class="episode-summary">${escapeHTML(summary.overview, "Evidence is ready for review.")}</p>
-    ${list(summary.topics).length ? `<p class="topic-line"><strong>Focus</strong> <em>${escapeHTML(summary.topics[0].label)}</em></p>` : ""}
-    ${next ? `<div class="next-task"><span>Next practice task</span><p>${escapeHTML(next.text)}</p></div>` : '<p class="supporting">No open practice task backed by evidence.</p>'}
-    <button class="text-button" data-tab="lesson">Open all lesson notes</button>
-  </section>`;
-}
-
-export function renderQuickPractice(state, lesson) {
-  const actor = humanActor(state);
-  const tasks = list(lesson.practice_plan?.tasks);
-  return `<section class="rail-section">
-    <div class="section-heading">
-      <div><p class="side-label">Practice plan</p></div>
-      <span class="count-label">${tasks.filter((item) => item.completed).length} of ${tasks.length} done</span>
+    <dl class="definition-grid inspector-provenance">
+      <dt>Kind</dt><dd>${escapeHTML(String(item.content_kind || "evidence").replaceAll("_", " "))}</dd>
+      <dt>Confidence</dt><dd>${renderConfidence(item.confidence).replace(/\s*confidence\s*/, "")}</dd>
+      <dt>Suggested by</dt><dd>${escapeHTML(item.generator_id, "Not recorded")}</dd>
+      <dt>Rights record</dt><dd>${escapeHTML(item.rights_id, "Not recorded")}</dd>
+    </dl>
+    <p class="supporting inspector-audit">Every decision is added to the revision record. The original suggestion is kept.</p>
+    <div class="keyboard-hint" role="note" aria-label="Keyboard shortcuts">
+      <div><kbd>J</kbd><kbd>K</kbd> next, previous</div>
+      <div><kbd>Space</kbd> play, pause</div>
     </div>
-    <ul class="quick-plan quiet-list">${tasks.slice(0, 4).map((item) => `<li><label><input type="checkbox" data-practice="${encodeId(item.task_id)}"
-      ${item.completed ? "checked" : ""} ${actor ? "" : "disabled"}><span>${escapeHTML(item.text)}</span></label></li>`).join("")
-      || '<li class="supporting">No plan has been projected.</li>'}</ul>
   </section>`;
+}
+
+function renderListenStep(state, item) {
+  const start = itemTime(item);
+  const end = start + itemDuration(item);
+  const source = escapeHTML(itemSource(item));
+  return `<h3 class="step-label">1. Listen</h3>
+    <p class="span-times"><b>${formatTime(start, false)}–${formatTime(end, false)}</b><span>${formatSpan(end - start)}</span></p>
+    <canvas class="span-wave" data-span-wave data-start="${start}" data-end="${end}" aria-hidden="true" hidden></canvas>
+    <div class="span-actions">
+      <button class="secondary-button" data-play-span data-start="${start}" data-end="${end}" data-source="${source}" aria-keyshortcuts="S">Play span <kbd aria-hidden="true">S</kbd></button>
+      <button class="secondary-button" data-action="toggle-loop" aria-pressed="${Boolean(state.loop)}" aria-keyshortcuts="L">Loop <kbd aria-hidden="true">L</kbd></button>
+    </div>`;
+}
+
+function formatSpan(seconds) {
+  return seconds < 60 ? `${Number(seconds.toFixed(1))} seconds` : `${formatTime(seconds, false)} long`;
+}
+
+function sourceEvents(state, lesson, kinds) {
+  return [...list(lesson.transcript_suggestions), ...list(lesson.full_transcript)]
+    .filter((item) => kinds.includes(item.content_kind) && state.activeSourceId && itemSource(item) === state.activeSourceId);
+}
+
+export function defaultExportOptions() {
+  return {
+    format: "html",
+    layer: "accepted_only",
+    timestamps: true,
+    intervalSeconds: 60,
+    pauseMs: "",
+    musicLayer: "accepted_only",
+    consent: {},
+  };
+}
+
+function renderConsent(kind, options) {
+  const box = (name, label) => `<label class="consent-check"><input type="checkbox" data-consent="${kind}-${name}" ${options.consent[`${kind}-${name}`] ? "checked" : ""}><span>${label}</span></label>`;
+  return box("rights", "I am allowed to export this material.")
+    + box("losses", "I know that the file holds less than the project: links, history and provenance are missing.");
+}
+
+function renderOptions(options, name, choices) {
+  return choices.map(([value, label]) => {
+    return `<option value="${value}" ${options[name] === value ? "selected" : ""}>${label}</option>`;
+  }).join("");
+}
+
+const LAYERS = [
+  ["accepted_only", "Accepted evidence only"],
+  ["include_machine_suggestions", "Also suggestions, marked as unreviewed"],
+];
+
+function countForLayer(items, layer) {
+  return layer === "accepted_only"
+    ? items.filter((item) => item.review_status !== "machine_suggested").length : items.length;
 }
 
 export function renderMusicExport(state, lesson) {
-  const notes = [
-    ...list(lesson.transcript_suggestions),
-    ...list(lesson.full_transcript),
-  ].filter((item) => item.content_kind === "note"
-    && state.activeSourceId
-    && itemSource(item) === state.activeSourceId);
-  const busy = state.busy?.has("music-export");
-  const canExport = Boolean(state.activeSourceId && notes.length && !busy);
-  const transcriptFormat = state.transcriptExportFormat || "html";
-  const transcriptReady = Boolean(state.activeSourceId && [
-    ...list(lesson.transcript_suggestions),
-    ...list(lesson.full_transcript),
-  ].some((item) => ["speech", "speech_over_music"].includes(item.content_kind)
-    && itemSource(item) === state.activeSourceId));
-  const inlineControls = transcriptFormat !== "webvtt";
+  const options = state.exportOptions || defaultExportOptions();
+  const notes = sourceEvents(state, lesson, ["note"]);
+  const count = countForLayer(notes, options.musicLayer);
+  const disabled = count && !state.busy?.has("music-export") ? "" : "disabled";
+  let hint = "Timed notes as a CSV table or a MIDI file.";
+  if (!notes.length) hint = "No notes in this recording yet. Run note transcription first.";
+  else if (!count) hint = "No suggested note is accepted yet.";
   return `<section class="rail-section export-section" id="exports-panel">
-    <p class="side-label">Export</p>
-    <div class="export-block">
-    <div class="section-heading"><h2>Music transcript</h2><span class="count-label">${notes.length} ${notes.length === 1 ? "note" : "notes"}</span></div>
-    <p class="supporting">Timed note evidence as research CSV or playable MIDI.</p>
-    <label class="consent-check"><input type="checkbox" data-export-rights>
-      <span>I am authorized to export this lesson evidence.</span></label>
-    <label class="consent-check"><input type="checkbox" data-export-losses>
-      <span>I understand that external formats cannot retain the complete evidence graph.</span></label>
+    <div class="section-heading"><h2>Export notes</h2><span class="count-label">${count} ${count === 1 ? "note" : "notes"}</span></div>
+    <p class="supporting">${hint}</p>
+    <label>Content <select data-export="musicLayer">${renderOptions(options, "musicLayer", LAYERS)}</select></label>
+    ${renderConsent("music", options)}
     <div class="dialog-actions">
-      <button class="secondary-button" data-action="export-csv" data-busy-key="music-export"
-        ${canExport ? "" : "disabled"}>Export CSV</button>
-      <button class="secondary-button" data-action="export-midi" data-busy-key="music-export"
-        ${canExport ? "" : "disabled"}>Export MIDI</button>
-    </div>
-    ${notes.length ? "" : '<p class="privacy-note">Run note transcription first to enable export.</p>'}
-    </div>
-    <div class="export-block">
-    <h2>Transcript</h2>
-    <p class="supporting">Accepted evidence by default. Machine suggestions can be included; they are labelled as unreviewed.</p>
-    <label>Format <select data-transcript-format><option value="html" ${transcriptFormat === "html" ? "selected" : ""}>HTML</option><option value="text" ${transcriptFormat === "text" ? "selected" : ""}>TXT</option><option value="webvtt" ${transcriptFormat === "webvtt" ? "selected" : ""}>WebVTT</option></select></label>
-    <label>Evidence layer <select data-transcript-layer><option value="accepted_only">Accepted evidence only</option><option value="include_machine_suggestions">Include machine suggestions (unreviewed)</option></select></label>
-    ${inlineControls ? `<label class="consent-check"><input type="checkbox" data-transcript-timestamps checked><span>Show inline timestamps</span></label><label>Timestamp interval (ms)<input type="number" min="1" value="60000" data-transcript-interval></label><label>Pause marker <select data-transcript-pause><option value="">Off</option><option value="1000">1 second</option><option value="2000">2 seconds</option><option value="3000">3 seconds</option></select></label>` : '<p class="privacy-note">WebVTT always carries cue timing; inline timestamps and pause markers are not rendered.</p>'}
-    <label class="consent-check"><input type="checkbox" data-transcript-rights><span>I am authorized to export this lesson evidence.</span></label>
-    <label class="consent-check"><input type="checkbox" data-transcript-losses><span>I acknowledge documented format losses.</span></label>
-    <div class="dialog-actions"><button class="secondary-button" data-action="export-transcript" data-busy-key="transcript-export" ${transcriptReady ? "" : "disabled"}>Export transcript</button></div>
+      <button class="secondary-button" data-action="export-csv" data-busy-key="music-export" ${disabled}>Export CSV</button>
+      <button class="secondary-button" data-action="export-midi" data-busy-key="music-export" ${disabled}>Export MIDI</button>
     </div>
   </section>`;
 }
 
-export function renderIntegrity(state, lesson) {
+export function renderTranscriptExport(state, lesson) {
+  const options = state.exportOptions || defaultExportOptions();
+  const speech = sourceEvents(state, lesson, ["speech", "speech_over_music"]);
+  const count = countForLayer(speech, options.layer);
+  const ready = count > 0 && !state.busy?.has("transcript-export");
+  return `<section class="rail-section export-section">
+    <h2>Export transcript</h2>
+    ${count ? "" : `<p class="supporting">${speech.length ? "No spoken passage is accepted yet." : "No speech in this recording yet."}</p>`}
+    <label>Format <select data-export="format">${renderOptions(options, "format", [["html", "HTML"], ["text", "Text"], ["webvtt", "WebVTT subtitles"]])}</select></label>
+    <label>Content <select data-export="layer">${renderOptions(options, "layer", LAYERS)}</select></label>
+    <div data-inline-options ${options.format === "webvtt" ? "hidden" : ""}>
+      <label class="consent-check"><input type="checkbox" data-export="timestamps" ${options.timestamps ? "checked" : ""}><span>Show times in the text</span></label>
+      <label>Seconds between times<input type="number" min="1" step="1" value="${escapeHTML(options.intervalSeconds)}" data-export="intervalSeconds"></label>
+      <label>Mark pauses from <select data-export="pauseMs">${renderOptions(options, "pauseMs", [["", "Off"], ["1000", "1 second"], ["2000", "2 seconds"], ["3000", "3 seconds"]])}</select></label>
+    </div>
+    ${renderConsent("transcript", options)}
+    <div class="dialog-actions"><button class="secondary-button" data-action="export-transcript" data-busy-key="transcript-export" ${ready ? "" : "disabled"}>Export transcript</button></div>
+  </section>`;
+}
+
+export function renderEvidenceState(lesson) {
   const remote = lesson.contains_remote_derived_evidence;
+  const origin = remote === true ? "Some evidence came from a remote service"
+    : remote === false ? "All on this device" : "Not fully recorded";
   return `<section class="rail-section integrity-section">
-    <p class="side-label">Research integrity</p>
-    <h2>Evidence state</h2>
+    <h2>About this evidence</h2>
     <dl class="definition-grid">
-      <dt>Processing</dt><dd>${remote === true ? "Contains remote-derived evidence" : remote === false ? "Local evidence only" : "Location not fully recorded"}</dd>
+      <dt>Processing</dt><dd>${origin}</dd>
+      <dt>Assessment</dt><dd>${lesson.statistics?.assessment_free ? "Describes, does not grade" : "Needs review"}</dd>
       <dt>Schema</dt><dd>${escapeHTML(lesson.schema_version)}</dd>
-      <dt>Assessment</dt><dd>${lesson.statistics?.assessment_free ? "Descriptive, not evaluative" : "Review required"}</dd>
     </dl>
-    <p class="privacy-note">Machine output stays pencilled in, separate from evidence, until a named person accepts it.</p>
   </section>`;
 }

@@ -37,6 +37,7 @@ from notewitness.analysis.suite.adapter import (
     LocalAnalysisCLIAdapter,
     LocalAnalysisCLIExecution,
     analysis_generator_parameters,
+    failure_reason,
 )
 from notewitness.analysis.suite.checkpoints import PUBLISHABLE_STATES
 from notewitness.analysis.suite.evidence import (
@@ -383,7 +384,9 @@ class LocalAnalysisRuntime:
             )
             if isinstance(exc, LocalAnalysisRuntimeError):
                 raise
-            raise LocalAnalysisRuntimeError("Local analysis run failed.") from exc
+            raise LocalAnalysisRuntimeError(
+                f"Local analysis run failed: {failure_reason(exc)}"
+            ) from exc
 
 
 def _write_failure_status(
@@ -404,6 +407,7 @@ def _write_failure_status(
         status_name,
         {
             "failure_code": type(exc).__name__,
+            "failure_reason": failure_reason(exc),
             "run_id": run_id,
             "source_id": request.source_id,
             "state": "integration_failed" if manifest_written else "failed",

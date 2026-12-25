@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from enum import StrEnum
 import hashlib
 from pathlib import Path
 from typing import Any
 
+from notewitness.core.evidence.decisions import ReviewDecisions, is_accepted_annotation
+from notewitness.core.evidence.graph import EvidenceGraph
 from notewitness.core.exports import (
     ExportFormat,
     ExportPreflight,
@@ -34,7 +35,8 @@ from notewitness.core.transcription.renderers import (
     render_txt,
     render_webvtt,
 )
-from notewitness.lessons.review_rules import reviewed_record_ids
+from notewitness.lessons.lesson_notes import LessonNotesProjector
+from notewitness.lessons.review_rules import EvidenceLayer, review_decisions
 from notewitness.projects.artifacts import publish_new_private_text
 from notewitness.projects.store import ProjectStore
 
@@ -58,11 +60,6 @@ _RENDERER = {
 }
 
 
-class TranscriptEvidenceLayer(StrEnum):
-    ACCEPTED_ONLY = "accepted_only"
-    INCLUDE_MACHINE_SUGGESTIONS = "include_machine_suggestions"
-
-
 class TranscriptExportError(RuntimeError):
     """A graph transcript cannot be projected without violating its contract."""
 
@@ -73,7 +70,7 @@ class TranscriptExportResult:
     path: str
     record_count: int
     source_id: str
-    evidence_layer: TranscriptEvidenceLayer
+    evidence_layer: EvidenceLayer
     checksum_sha256: str
     documented_losses: tuple[ProjectionLoss, ...]
 
@@ -83,7 +80,7 @@ class _ExportRequest:
     export_format: TranscriptExportFormat
     filename: str
     source_id: str
-    evidence_layer: TranscriptEvidenceLayer
+    evidence_layer: EvidenceLayer
     rights_authorized: bool
     loss_acknowledged: bool
     visible_timestamps: bool
@@ -95,16 +92,15 @@ class _ExportRequest:
 class _EventSelection:
     targets: Mapping[object, Mapping[str, Any]]
     source_id: str
-    evidence_layer: TranscriptEvidenceLayer
-    accepted_sources: frozenset[str]
-    superseded_annotations: frozenset[str]
-    rejected_suggestions: frozenset[str]
+    evidence_layer: EvidenceLayer
+    decisions: ReviewDecisions
 
 
 @dataclass(frozen=True, slots=True)
 class _SegmentProjection:
     source_id: str
     stream_id: str
+    speakers: Mapping[str, str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,7 +130,7 @@ class TranscriptEvidenceExportService:
         export_format: TranscriptExportFormat | str,
         filename: str,
         source_id: str,
-        evidence_layer: TranscriptEvidenceLayer | str,
+        evidence_layer: EvidenceLayer | str,
         rights_authorized: bool,
         loss_preview_acknowledged: bool,
         visible_timestamps: bool = True,
@@ -170,10 +166,10 @@ class TranscriptEvidenceExportService:
 
 
 def _export_selection(
-    export_format: TranscriptExportFormat | str, evidence_layer: TranscriptEvidenceLayer | str
-) -> tuple[TranscriptExportFormat, TranscriptEvidenceLayer]:
+    export_format: TranscriptExportFormat | str, evidence_layer: EvidenceLayer | str
+) -> tuple[TranscriptExportFormat, EvidenceLayer]:
     try:
-        return TranscriptExportFormat(export_format), TranscriptEvidenceLayer(evidence_layer)
+        return TranscriptExportFormat(export_format), EvidenceLayer(evidence_layer)
     except ValueError as exc:
         raise TranscriptExportError("Transcript format or evidence layer is invalid.") from exc
 
@@ -251,20 +247,15 @@ def _document(
         targets,
         request.source_id,
         request.evidence_layer,
-        frozenset(_body_references(events, "source_suggestion_id")),
-        frozenset(_body_references(events, "source_annotation_id")),
-        frozenset(
-            reviewed_record_ids(
-                (item for item in payload.get("revisions", ()) if isinstance(item, Mapping)),
-                "reject",
-            )
-        ),
+        review_decisions(payload),
     )
     entries = _selected_entries(events, selection)
     _require_entries(entries, request.evidence_layer)
     stream_id = _single_stream(entries)
     record_ids = tuple(str(event["id"]) for event, _ in entries)
-    projection = _SegmentProjection(request.source_id, stream_id)
+    projection = _SegmentProjection(
+        request.source_id, stream_id, _speaker_names(payload)
+    )
     segments = tuple(
         _segment(index, event, target, projection)
         for index, (event, target) in enumerate(entries, start=1)
@@ -310,12 +301,11 @@ def _entry_for_event(
 
 
 def _eligible_event(event: Mapping[str, Any], selection: _EventSelection) -> bool:
-    event_id, status, body = event.get("id"), event.get("review_status"), event.get("body")
     return all(
         (
             _eligible_speech_type(event.get("type")),
-            _eligible_review_status(status, event_id, selection),
-            _has_transcript_text(body),
+            _eligible_review_status(event, selection),
+            _has_transcript_text(event.get("body")),
         )
     )
 
@@ -325,20 +315,15 @@ def _eligible_speech_type(value: object) -> bool:
 
 
 def _eligible_review_status(
-    status: object,
-    event_id: object,
+    event: Mapping[str, Any],
     selection: _EventSelection,
 ) -> bool:
-    if status not in {"human_accepted", "human_created", "machine_suggested"}:
-        return False
-    if event_id in selection.superseded_annotations or event_id in selection.rejected_suggestions:
-        return False
-    return not (
-        status == "machine_suggested"
-        and (
-            selection.evidence_layer is TranscriptEvidenceLayer.ACCEPTED_ONLY
-            or event_id in selection.accepted_sources
-        )
+    suggested = (
+        event.get("review_status") == "machine_suggested"
+        and selection.evidence_layer is not EvidenceLayer.ACCEPTED_ONLY
+    )
+    return (suggested or is_accepted_annotation(event)) and selection.decisions.is_current(
+        str(event.get("id"))
     )
 
 
@@ -349,10 +334,10 @@ def _has_transcript_text(body: object) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
-def _require_entries(entries: list[tuple[Mapping[str, Any], Mapping[str, Any]]], layer: TranscriptEvidenceLayer) -> None:
+def _require_entries(entries: list[tuple[Mapping[str, Any], Mapping[str, Any]]], layer: EvidenceLayer) -> None:
     if entries:
         return
-    label = "accepted" if layer is TranscriptEvidenceLayer.ACCEPTED_ONLY else "accepted or machine-suggested"
+    label = "accepted" if layer is EvidenceLayer.ACCEPTED_ONLY else "accepted or machine-suggested"
     raise TranscriptExportError(f"No {label} speech evidence is available for this source.")
 
 
@@ -363,16 +348,25 @@ def _single_stream(entries: list[tuple[Mapping[str, Any], Mapping[str, Any]]]) -
     return next(iter(streams))
 
 
-def _body_references(
-    events: tuple[Mapping[str, Any], ...],
-    field: str,
-) -> set[str]:
+def _speaker_names(payload: Mapping[str, Any]) -> dict[str, str]:
+    """Name each event's speaker by role, or by the anonymous label shown in the notes."""
+
+    actors = [item for item in payload.get("actors", ()) if isinstance(item, Mapping)]
+    names: dict[str, str] = {}
+    for actor in actors:
+        role = str(actor.get("role"))
+        same_role = [item.get("id") for item in actors if str(item.get("role")) == role]
+        number = same_role.index(actor.get("id")) + 1
+        names[str(actor.get("id"))] = role if len(same_role) == 1 else f"{role} {number}"
+    notes = LessonNotesProjector.project(EvidenceGraph(payload))
+    roles = {str(actor.get("id")): str(actor.get("role")) for actor in actors}
     return {
-        str(body[field])
-        for event in events
-        if event.get("review_status") in {"human_accepted", "human_created"}
-        and isinstance((body := event.get("body")), Mapping)
-        and isinstance(body.get(field), str)
+        entry.event_id: (
+            names.get(entry.actor_id, entry.actor_role)
+            if entry.actor_role == roles.get(entry.actor_id) and entry.actor_role != "unknown"
+            else entry.actor_role
+        )
+        for entry in (*notes.full_transcript, *notes.transcript_suggestions)
     }
 
 
@@ -405,7 +399,7 @@ def _has_usable_source_target_timing(selector: Mapping[object, object]) -> bool:
         return False
     if not _has_non_boolean_duration(selector):
         return False
-    return selector["start_us"] >= 0 and selector["duration_us"] > 0
+    return selector["start_us"] >= 0 and selector["duration_us"] >= 0
 
 
 def _has_non_boolean_start(selector: Mapping[object, object]) -> bool:
@@ -440,8 +434,7 @@ def _segment(
         and 0 <= value <= 1
         else 1.0
     )
-    actor_id = event.get("actor_id")
-    speaker = actor_id if isinstance(actor_id, str) and actor_id else None
+    speaker = " ".join(projection.speakers.get(str(event.get("id")), "").split()) or None
     if len(text) > MAX_TEXT_CHARS or "\x00" in text:
         raise TranscriptExportError(
             f"Transcript event {event.get('id')!r} has text that cannot be exported."
@@ -451,7 +444,8 @@ def _segment(
         projection.source_id,
         projection.stream_id,
         start_us,
-        start_us + selector["duration_us"],
+        # Transcript formats need a length; a point in time gets the shortest one.
+        start_us + max(1, selector["duration_us"]),
         text,
         "mul",
         numeric_confidence,

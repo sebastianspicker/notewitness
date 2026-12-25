@@ -109,11 +109,14 @@ def project_workbench(project_root: str) -> dict[str, Any]:
 def resolve_media_source(
     project_root: str,
     source_id: str,
+    *,
+    snapshot: ProjectSnapshot | None = None,
 ) -> tuple[ProjectSnapshot, Mapping[str, Any], PurePosixPath]:
     """Resolve only an ingested project-relative media source."""
 
     identifier(source_id, "source_id")
-    snapshot = ProjectStore(project_root).load()
+    if snapshot is None:
+        snapshot = ProjectStore(project_root).load()
     source = index(snapshot.payload, "sources").get(source_id)
     if source is None or not _is_project_media_source(source):
         raise ReviewError("Media source is unavailable.")

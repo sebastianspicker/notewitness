@@ -1,4 +1,9 @@
-# NoteWitness
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/notewitness-dark.svg">
+    <img src="docs/images/notewitness-light.svg" alt="NoteWitness" width="332">
+  </picture>
+</h1>
 
 [![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
@@ -47,9 +52,9 @@ private lesson data. The full gallery lives on the
 
 | | |
 |---|---|
-| ![Review queue with machine suggestions awaiting a human decision](docs/screenshots/review-queue.png)<br>**Review queue.** Suggestions wait until a named person accepts, revises, or rejects them, with the source span, generator, confidence, and rights record in view. | ![Accepted decision feedback and session log](docs/screenshots/review-decision.png)<br>**Decision feedback.** Accepting appends a decision, advances the queue, and logs the outcome. Original machine output is never overwritten. |
-| ![Full transcript with speech, notes, pitch, and music on one timeline](docs/screenshots/transcript.png)<br>**Full transcript.** Speech, notes, pitch, music, and overlap stay on one chronological evidence record. | ![Lesson notes projection with practice tasks and exports](docs/screenshots/lesson-notes.png)<br>**Lesson notes.** An evidence-backed projection of the teaching sequence, practice tasks, and exports. |
-| ![Review queue in the dark theme](docs/screenshots/dark-theme.png)<br>**Dark theme.** The same source-first layout in a low-light palette. | ![Phone-sized review queue layout](docs/screenshots/mobile-review.png)<br>**Narrow layout.** The review flow stays usable on a phone-sized viewport. |
+| ![Review queue with the chosen span marked in the tracks and in the list](docs/screenshots/review-queue.png)<br>**Review queue.** Suggestions wait until a named person accepts, revises, or rejects them. The chosen span is marked in the tracks, in the list, and beside the decision. | ![An accepted suggestion as a solid block, the next one selected](docs/screenshots/review-decision.png)<br>**After a decision.** The accepted suggestion turns into a solid block and the next one is selected. Original machine output is never overwritten. |
+| ![Transcript with speech and music in the order they were heard](docs/screenshots/transcript.png)<br>**Transcript.** Speech, notes, pitch, music, and overlap stay on one chronological evidence record. | ![Lesson notes projection with practice tasks and exports](docs/screenshots/lesson-notes.png)<br>**Lesson notes.** An evidence-backed projection of the teaching sequence, practice tasks, and exports. |
+| ![Review queue in the dark theme](docs/screenshots/dark-theme.png)<br>**Dark theme.** The same layout for dark rooms. | ![Review on a phone with the decision first](docs/screenshots/mobile-review.png)<br>**Phone.** The decision comes first and playback stays at the bottom edge. |
 
 ## What it does
 
@@ -92,7 +97,7 @@ review workflow only.
 
 - Python 3.11 or newer.
 - A current browser for the workbench.
-- Node.js for the repository verification script and mock-data demo build.
+- Node.js 22.15 or newer for the repository verification script and mock-data demo build.
 - macOS for commands that run external tools through the current
   network-denying sandbox.
 - Operator-supplied tools, models, and license metadata for optional processing.
@@ -182,8 +187,9 @@ PYTHONPATH=src python3 -m notewitness workbench /path/to/private/project \
   --runtime-config /path/to/private/runtime.json
 ```
 
-Run `PYTHONPATH=src python3 -m notewitness runtime-doctor --help` to probe the
-same local tools and models without starting a job.
+`notewitness runtime-doctor` probes the same local tools and models without
+starting a job; pass it the tool and model paths as shown in the
+[operator guide](docs/operator-guide.md#core-workflow).
 
 The current macOS runner denies network access and bounds process execution,
 but it does not confine filesystem access. Approved tools keep the invoking
@@ -238,9 +244,10 @@ Run the complete local gate before submitting a change:
 bash scripts/verify.sh
 ```
 
-The gate checks public-file hygiene, JSON, CLI behavior, JavaScript syntax,
-and the mock-data demo build. CI runs it on Python 3.11 and
-3.14, then installs the package on macOS and checks all three entry points.
+The gate checks public-file hygiene, import rules, JSON, CLI behavior,
+JavaScript syntax, and the mock-data demo build. For Dependabot pull requests and
+manual runs, CI runs it on Python 3.11 and 3.14 and, separately, installs the
+package on macOS and checks all three entry points.
 
 ## Security and privacy
 

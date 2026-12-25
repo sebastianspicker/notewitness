@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
 import json
 import math
+import numbers
+import os
 from pathlib import Path
 import sys
 from typing import Any
 
 
 MAX_BYTES = 2 * 1024 * 1024
+MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 MAX_ITEMS = 50_000
 MAX_STRING = 4_096
+MAX_PITCH_BENDS = 32
 REQUEST_KEYS = {
     "schema_version", "stage", "version", "generator_id", "model", "job_id",
     "source_id", "media", "score", "spans", "parameters", "continuation_token",
@@ -96,16 +101,102 @@ def response(hypotheses: Iterable[dict[str, Any]], diagnostics: Iterable[str] = 
     items = list(hypotheses)
     if len(items) > MAX_ITEMS:
         raise BridgeError("provider returned too many hypotheses")
+    notes = list(diagnostics)
+    shortened = 0
+    for index, item in enumerate(items):
+        items[index], was_shortened = _compact(item)
+        shortened += was_shortened
+    if shortened:
+        notes.append(f"notes with pitch bends reduced to {MAX_PITCH_BENDS} points: {shortened}")
     output = {
         "state": "ready" if items else "not_detected",
         "hypotheses": items,
-        "diagnostics": list(dict.fromkeys(diagnostics)),
+        "diagnostics": list(dict.fromkeys(notes)),
         "continuation_token": None,
     }
     encoded = json.dumps(output, separators=(",", ":"), allow_nan=False).encode("utf-8")
-    if len(encoded) > MAX_BYTES:
-        raise BridgeError("provider response exceeds 2 MiB")
+    if len(encoded) > MAX_RESPONSE_BYTES:
+        raise BridgeError(
+            f"provider response exceeds 8 MiB with {len(items)} results; "
+            "analyse a shorter span (--start-us, --duration-us)"
+        )
     sys.stdout.buffer.write(encoded)
+
+
+def _compact(item: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    """Round measured values and thin long pitch-bend lists to keep the response small."""
+
+    result = dict(item)
+    for key in ("confidence", "amplitude", "frequency_hz"):
+        if result.get(key) is not None:
+            result[key] = round(result[key], 4)
+    bends = result.get("pitch_bend_values")
+    if not bends:
+        return result, False
+    shortened = len(bends) > MAX_PITCH_BENDS
+    if shortened:
+        last = len(bends) - 1
+        bends = [bends[round(step * last / (MAX_PITCH_BENDS - 1))] for step in range(MAX_PITCH_BENDS)]
+    result["pitch_bend_values"] = [round(bend, 4) for bend in bends]
+    return result, shortened
+
+
+@contextmanager
+def provider_output_suppressed() -> Iterator[None]:
+    """Keep third-party diagnostics outside the one-document stdout protocol."""
+
+    saved: list[tuple[int, int]] = []
+    sink: int | None = None
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        for descriptor in (1, 2):
+            saved.append((descriptor, os.dup(descriptor)))
+        sink = os.open(os.devnull, os.O_WRONLY)
+        for descriptor, _saved_descriptor in saved:
+            os.dup2(sink, descriptor)
+    except OSError as exc:
+        _restore_provider_descriptors(saved, suppress_errors=True)
+        _close_provider_descriptors(saved, sink)
+        raise BridgeError("provider output isolation is unavailable") from exc
+    try:
+        yield
+    finally:
+        try:
+            sys.stdout.flush()
+            sys.stderr.flush()
+        finally:
+            try:
+                _restore_provider_descriptors(saved)
+            finally:
+                _close_provider_descriptors(saved, sink)
+
+
+def _restore_provider_descriptors(
+    saved: list[tuple[int, int]], *, suppress_errors: bool = False
+) -> None:
+    for descriptor, saved_descriptor in saved:
+        try:
+            os.dup2(saved_descriptor, descriptor)
+        except OSError:
+            if not suppress_errors:
+                raise
+
+
+def _close_provider_descriptors(
+    saved: list[tuple[int, int]], sink: int | None
+) -> None:
+    for _descriptor, saved_descriptor in saved:
+        os.close(saved_descriptor)
+    if sink is not None:
+        os.close(sink)
+
+
+def provider_error(message: str, cause: Exception) -> BridgeError:
+    """Name what the provider reported; its own output is suppressed."""
+
+    detail = " ".join(f"{type(cause).__name__}: {cause}".split())
+    return BridgeError(f"{message}: {detail[:400]}")
 
 
 def bounded_span(request: Mapping[str, Any], start_us: int, end_us: int) -> dict[str, Any]:
@@ -120,8 +211,52 @@ def bounded_span(request: Mapping[str, Any], start_us: int, end_us: int) -> dict
     raise BridgeError("provider returned a span outside the request")
 
 
+class SpanLimiter:
+    """Cut provider events down to the requested spans and count what was changed."""
+
+    def __init__(self, request: Mapping[str, Any]) -> None:
+        self._request = request
+        self._dropped = 0
+        self._clipped = 0
+
+    def fit(self, start_us: int, end_us: int) -> dict[str, Any] | None:
+        """Return the span inside the request, or ``None`` when nothing is left."""
+
+        if start_us < 0 or end_us <= start_us:
+            raise BridgeError("provider returned an invalid time span")
+        best: tuple[int, int, str] | None = None
+        for requested in self._request["spans"]:
+            start = max(start_us, requested["start_us"])
+            end = min(end_us, requested["start_us"] + requested["duration_us"])
+            if end > start and (best is None or end - start > best[1] - best[0]):
+                best = (start, end, requested["stream_id"])
+        if best is None:
+            self._dropped += 1
+            return None
+        start, end, stream_id = best
+        self._clipped += (start, end) != (start_us, end_us)
+        return {"stream_id": stream_id, "start_us": start, "duration_us": end - start}
+
+    def diagnostics(self) -> list[str]:
+        if not self._dropped and not self._clipped:
+            return []
+        message = (
+            f"dropped {self._dropped} events outside the requested spans "
+            f"and clipped {self._clipped} at their borders"
+        )
+        return [message]
+
+
+def integer(value: Any) -> int | None:
+    """Accept any integral number, including numeric-library scalars."""
+
+    if isinstance(value, bool) or not isinstance(value, numbers.Integral):
+        return None
+    return int(value)
+
+
 def seconds_to_us(value: Any, label: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
         raise BridgeError(f"{label} must be a non-negative finite number")
     try:
         scaled = float(value) * 1_000_000
@@ -135,7 +270,7 @@ def seconds_to_us(value: Any, label: str) -> int:
 def confidence(value: Any) -> float | None:
     if value is None:
         return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 <= value <= 1:
+    if isinstance(value, bool) or not isinstance(value, numbers.Real) or not math.isfinite(value) or not 0 <= value <= 1:
         raise BridgeError("provider confidence must be in [0, 1]")
     return float(value)
 

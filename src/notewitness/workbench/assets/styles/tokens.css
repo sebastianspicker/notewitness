@@ -1,30 +1,17 @@
 /*
- * Critical Edition tokens.
+ * Design tokens.
  *
- * The workbench is set like a critical edition of a lesson: machine output is
- * pencilled in (graphite, dashed, open sigil) and human-accepted evidence is
- * inked (ink, solid, filled sigil). Rubric red is reserved for "now" and
- * "attention": the playhead, the current reading, and errors.
+ * The workbench is a listening instrument: neutral greys, black and white, and
+ * one signal colour. Marker yellow means "this span": the same stroke runs
+ * through the waveform, the tracks and the text of the selected record. It
+ * always sits next to black, so it never carries meaning by colour alone.
  *
- * Fonts are bundled (SIL OFL 1.1, licences beside the files) because the
+ * Review state is a shape: empty brackets for a suggestion, a solid block for
+ * accepted evidence. Red is reserved for errors and for the microphone.
+ *
+ * The font is bundled (SIL OFL 1.1, licence beside the file) because the
  * workbench is offline and its CSP only allows same-origin resources.
  */
-
-@font-face {
-  font-family: "Newsreader";
-  src: url("../fonts/newsreader-roman.woff2") format("woff2");
-  font-style: normal;
-  font-weight: 360 620;
-  font-display: swap;
-}
-
-@font-face {
-  font-family: "Newsreader";
-  src: url("../fonts/newsreader-italic.woff2") format("woff2");
-  font-style: italic;
-  font-weight: 360 620;
-  font-display: swap;
-}
 
 @font-face {
   font-family: "Atkinson Hyperlegible Next";
@@ -37,53 +24,42 @@
 :root {
   color-scheme: light;
 
-  /* Paper and ink. */
-  --paper: #f5f2ea;
-  --paper-sunk: #ece7db;
-  --paper-raised: #fbfaf6;
-  --ink: #1c1a16;
-  --ink-2: #48443b;
-  --ink-3: #686256;
-  --rule: #ddd6c7;
-  --rule-strong: #b9b1a0;
-  --edge: #8a8373;
+  /* Surfaces: the bench holds controls, the surface holds evidence. */
+  --bench: #e2e2e2;
+  --bench-hover: #d2d2d2;
+  --surface: #fff;
+  --surface-hover: #f1f1f1;
 
-  /* Pencil: machine suggestions that are not yet evidence. */
-  --graphite: #4d5158;
-  --pencil-mark: #7c8087;
-  --pencil-wash: #e8e6e0;
+  /* Ink, from strongest to quietest. All pass 4.5:1 on bench and surface. */
+  --ink: #000;
+  --ink-2: #333;
+  --ink-3: #575757;
+  --on-ink: #fff;
 
-  /* Ink-green: accepted, human-established evidence. */
-  --accepted: #2a5a46;
-  --accepted-wash: #dfe8df;
+  /* Lines: --line separates, --edge bounds a control (3:1). */
+  --line: #cbcbcb;
+  --edge: #707070;
 
-  /* Rubric: now, current, attention. */
-  --rubric: #ad3519;
-  --rubric-wash: #f4e1d8;
+  /* Signal. */
+  --marker: #ffd60a;
+  --on-marker: #000;
+  --alert: #b80f05;
+  --on-alert: #fff;
 
-  --focus: var(--ink);
-  --selection: #e9d9b8;
-  --scrim: rgb(28 26 22 / 36%);
+  --scrim: rgb(0 0 0 / 50%);
+  --lift: 0 12px 40px rgb(0 0 0 / 28%);
 
   /* Type. */
-  --serif: "Newsreader", "Iowan Old Style", "Palatino Linotype", Georgia, serif;
   --sans: "Atkinson Hyperlegible Next", "Segoe UI", system-ui, sans-serif;
-  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
-  --t-2xs: 11px;
-  --t-xs: 12px;
+  --t-track: 11.5px;
   --t-sm: 13px;
   --t-ui: 14px;
-  --t-body: 15px;
-  --t-read: 18px;
-  --t-h3: 21px;
-  --t-h2: 26px;
-  --t-h1: 31px;
-  --lh-tight: 1.2;
-  --lh-ui: 1.4;
-  --lh-read: 1.45;
-  --measure: 62ch;
+  --t-body: 16px;
+  --t-read: 19px;
+  --t-title: 22px;
+  --measure: 68ch;
 
-  /* Space: 4px base, 24px rhythm. */
+  /* Space, on a 4px base. */
   --s-1: 4px;
   --s-2: 8px;
   --s-3: 12px;
@@ -91,62 +67,50 @@
   --s-5: 20px;
   --s-6: 24px;
   --s-8: 32px;
-  --s-10: 40px;
-  --s-12: 48px;
 
-  /* Shape, elevation, motion. */
-  --r-1: 2px;
-  --r-2: 4px;
-  --hairline: 1px solid var(--rule);
-  --lift: 0 1px 0 var(--rule), 0 16px 40px -16px rgb(28 26 22 / 32%);
-  --dur-1: 120ms;
-  --dur-2: 180ms;
+  /* Shape and motion. */
+  --r: 3px;
+  --dur: 120ms;
   --ease: cubic-bezier(.2, .7, .2, 1);
 
   /* Layout. */
-  --header-h: 56px;
-  --transport-h: 60px;
-  --rail-w: 216px;
-  --inspector-w: 352px;
-  --margin-w: 76px;
-  --gutter: var(--s-8);
+  --header-h: 48px;
+  --transport-h: 52px;
+  --track-label-w: 136px;
+  --tools-w: 288px;
+  --inspector-w: 384px;
+  --time-w: 60px;
+  --gutter: var(--s-5);
   --target: 32px;
 }
 
 :root[data-theme="dark"] {
   color-scheme: dark;
 
-  /* Lamplight: warm near-black paper, bone ink. */
-  --paper: #161510;
-  --paper-sunk: #201e17;
-  --paper-raised: #23211a;
-  --ink: #ede7d9;
-  --ink-2: #c8c0ae;
-  --ink-3: #a19a8b;
-  --rule: #322f26;
-  --rule-strong: #5a5444;
-  --edge: #77705f;
+  --bench: #262626;
+  --bench-hover: #383838;
+  --surface: #000;
+  --surface-hover: #1b1b1b;
 
-  --graphite: #b2b6be;
-  --pencil-mark: #80848c;
-  --pencil-wash: #24241f;
+  --ink: #fff;
+  --ink-2: #d6d6d6;
+  --ink-3: #a8a8a8;
+  --on-ink: #000;
 
-  --accepted: #93c7ab;
-  --accepted-wash: #1c2a22;
+  --line: #3d3d3d;
+  --edge: #8c8c8c;
 
-  --rubric: #f08a6c;
-  --rubric-wash: #3b2119;
+  --alert: #ff7466;
+  --on-alert: #000;
 
-  --focus: var(--ink);
-  --selection: #4a3c22;
-  --scrim: rgb(0 0 0 / 56%);
-  --lift: 0 1px 0 var(--rule), 0 16px 40px -16px rgb(0 0 0 / 70%);
+  --scrim: rgb(0 0 0 / 70%);
+  --lift: 0 0 0 1px #3d3d3d, 0 12px 40px rgb(0 0 0 / 80%);
 }
 
 @media (max-width: 1280px) {
-  :root { --inspector-w: 320px; --rail-w: 200px; --gutter: var(--s-6); }
+  :root { --inspector-w: 344px; --track-label-w: 124px; --gutter: var(--s-4); }
 }
 
 @media (max-width: 760px) {
-  :root { --margin-w: 64px; --gutter: var(--s-4); --t-read: 17px; --t-h2: 24px; }
+  :root { --track-label-w: 92px; --t-read: 18px; --target: 44px; }
 }

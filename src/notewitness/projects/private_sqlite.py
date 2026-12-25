@@ -5,12 +5,10 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from enum import Enum
-import errno
 import os
 from pathlib import Path
 import sqlite3
 import stat
-import sys
 
 from notewitness.projects.private_fs import (
     PrivateDirectory,
@@ -59,9 +57,8 @@ class PrivateSQLiteDatabase:
 
     ``errors`` maps each failure kind to the owning store's exception.
     ``leading_pragmas`` run before the shared busy-timeout/WAL/FULL pragmas.
-    When ``defer_close_failure_to_active_exception`` is true, a sidecar close
-    failure never replaces any exception already being handled; otherwise it
-    is suppressed only after this module's own sidecar validation failed.
+    ``defer_close_failure_to_active_exception`` is accepted for callers; no
+    database file is opened and closed here anymore, so it has no effect.
     """
 
     def __init__(
@@ -77,14 +74,13 @@ class PrivateSQLiteDatabase:
         self._errors = errors
         self._busy_timeout_ms = validated_busy_timeout_ms(busy_timeout_ms)
         self._leading_pragmas = leading_pragmas
-        self._defer_close_failure = defer_close_failure_to_active_exception
         try:
             with private_directory(
                 self.path.parent, require_trusted_ancestors=True
             ) as parent:
                 self._parent_identity = parent.identity
         except PrivatePathError as exc:
-            raise errors(PrivateSQLiteFailure.PARENT_NOT_PRIVATE) from exc
+            raise _with_cause(errors(PrivateSQLiteFailure.PARENT_NOT_PRIVATE), exc) from exc
 
     @contextmanager
     def connection(self) -> Iterator[sqlite3.Connection]:
@@ -119,7 +115,8 @@ class PrivateSQLiteDatabase:
                     self.secure_sidecars(parent)
                     parent.require_current()
         except PrivatePathError as exc:
-            raise self._errors(PrivateSQLiteFailure.PARENT_IDENTITY_CHANGED) from exc
+            failure = self._errors(PrivateSQLiteFailure.PARENT_IDENTITY_CHANGED)
+            raise _with_cause(failure, exc) from exc
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
@@ -128,24 +125,21 @@ class PrivateSQLiteDatabase:
             try:
                 yield connection
             except BaseException:
-                connection.execute("ROLLBACK")
+                # SQLite rolls back by itself on errors such as a full disk.
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
                 raise
             else:
                 connection.execute("COMMIT")
 
     def secure_sidecars(self, parent: PrivateDirectory) -> None:
-        """Privatize the database file and any WAL/SHM sidecar through their FDs."""
+        """Privatize the database file and any WAL/SHM sidecar by name."""
         for suffix in _SIDECAR_SUFFIXES:
             self.secure_sidecar(parent, self.path.name + suffix)
 
     def secure_sidecar(self, parent: PrivateDirectory, name: str) -> None:
         """Privatize one flat child of ``parent`` with this store's error policy."""
-        secure_sidecar(
-            parent,
-            name,
-            self._errors,
-            defer_close_failure_to_active_exception=self._defer_close_failure,
-        )
+        secure_sidecar(parent, name, self._errors)
 
     def _prepare_path(self, parent: PrivateDirectory) -> None:
         try:
@@ -163,69 +157,36 @@ class PrivateSQLiteDatabase:
         try:
             require_private_regular(metadata, self.path.name)
         except PrivatePathError as exc:
-            if stat.S_ISREG(metadata.st_mode):
-                raise self._errors(PrivateSQLiteFailure.DATABASE_NOT_PRIVATE) from exc
-            raise self._errors(PrivateSQLiteFailure.DATABASE_NOT_REGULAR) from exc
+            failure = (
+                PrivateSQLiteFailure.DATABASE_NOT_PRIVATE
+                if stat.S_ISREG(metadata.st_mode)
+                else PrivateSQLiteFailure.DATABASE_NOT_REGULAR
+            )
+            raise _with_cause(self._errors(failure), exc) from exc
 
 
-def secure_sidecar(
-    parent: PrivateDirectory,
-    name: str,
-    errors: ErrorTranslator,
-    *,
-    defer_close_failure_to_active_exception: bool = False,
-) -> None:
-    """Secure an opened SQLite file so a pathname swap cannot redirect chmod."""
-    descriptor = _open_sidecar_descriptor(parent, name, errors)
-    if descriptor is None:
-        return
-    failed = False
+def secure_sidecar(parent: PrivateDirectory, name: str, errors: ErrorTranslator) -> None:
+    """Secure one SQLite file by name, without ever opening it.
+
+    Closing any descriptor of a file drops every POSIX lock this process holds
+    on it, including the locks of SQLite connections in other threads.
+    """
     try:
-        try:
-            metadata = os.fstat(descriptor)
-            if not stat.S_ISREG(metadata.st_mode):
-                failed = True
-                raise errors(PrivateSQLiteFailure.SIDECAR_NOT_REGULAR)
-            if metadata.st_uid != os.getuid():
-                failed = True
-                raise errors(PrivateSQLiteFailure.SIDECAR_NOT_PRIVATE)
-            os.fchmod(descriptor, _FILE_MODE)
-        except OSError as exc:
-            failed = True
-            raise errors(PrivateSQLiteFailure.SIDECAR_ACCESS_FAILED) from exc
-    finally:
-        preserve_failure = failed or (
-            defer_close_failure_to_active_exception and sys.exception() is not None
-        )
-        _close_sidecar_descriptor(descriptor, errors, preserve_failure=preserve_failure)
-
-
-def _open_sidecar_descriptor(
-    parent: PrivateDirectory, name: str, errors: ErrorTranslator
-) -> int | None:
-    """Open a sidecar or classify its race-safe absence and unsafe path errors."""
-    try:
-        return parent.open_file(
-            name,
-            os.O_RDONLY
-            | getattr(os, "O_CLOEXEC", 0)
-            | getattr(os, "O_NONBLOCK", 0),
-        )
+        metadata = parent.stat(name)
+        if not stat.S_ISREG(metadata.st_mode):
+            raise errors(PrivateSQLiteFailure.SIDECAR_NOT_REGULAR)
+        if metadata.st_uid != os.getuid():
+            raise errors(PrivateSQLiteFailure.SIDECAR_NOT_PRIVATE)
+        if stat.S_IMODE(metadata.st_mode) != _FILE_MODE:
+            os.chmod(name, _FILE_MODE, dir_fd=parent.descriptor, follow_symlinks=False)
     except FileNotFoundError:
         # SQLite may remove WAL and SHM files while its connection closes.
-        return None
+        return
     except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise errors(PrivateSQLiteFailure.SIDECAR_NOT_REGULAR) from exc
         raise errors(PrivateSQLiteFailure.SIDECAR_ACCESS_FAILED) from exc
 
 
-def _close_sidecar_descriptor(
-    descriptor: int, errors: ErrorTranslator, *, preserve_failure: bool
-) -> None:
-    """Close an opened sidecar without obscuring an earlier failure."""
-    try:
-        os.close(descriptor)
-    except OSError as exc:
-        if not preserve_failure:
-            raise errors(PrivateSQLiteFailure.SIDECAR_ACCESS_FAILED) from exc
+def _with_cause(error: Exception, cause: PrivatePathError) -> Exception:
+    """Keep the store's own wording and add which path was refused."""
+    error.args = (f"{error}: {cause}",)
+    return error

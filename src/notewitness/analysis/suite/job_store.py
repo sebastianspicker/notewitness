@@ -10,6 +10,7 @@ import math
 from pathlib import Path
 import sqlite3
 import time
+from uuid import uuid4
 
 from notewitness.core.analysis.analysis import (
     MAX_CONTINUATION_TOKEN_CHARS,
@@ -55,6 +56,10 @@ CREATE TABLE IF NOT EXISTS analysis_jobs (
 CREATE INDEX IF NOT EXISTS analysis_jobs_claim_idx
 ON analysis_jobs(state, created_at);
 """
+
+
+# Leaves room for the token within the bound of an owner ID.
+_MAX_WORKER_CHARS = 200
 
 
 class JobStoreError(RuntimeError):
@@ -150,9 +155,14 @@ class SQLiteJobStore:
         settings_fingerprint_sha256: str,
         score_sha256: str | None,
     ) -> DurableJob | None:
-        """Atomically claim one queued/paused job after exact resume checks."""
+        """Atomically claim one queued/paused job after exact resume checks.
+
+        The returned job's ``owner_id`` ends in a random token of this claim and is
+        the only name that can change the job until it is released or recovered.
+        """
         _identifier(job_id, "job_id")
         _identifier(owner_id, "owner_id")
+        claimed_by = f"{owner_id[:_MAX_WORKER_CHARS]}:{uuid4().hex}"
         lease_until = time.time() + _lease_seconds(lease_seconds)
         with self._transaction() as connection:
             job = self._required(connection, job_id)
@@ -171,7 +181,7 @@ class SQLiteJobStore:
                    WHERE job_id = ? AND state IN (?, ?) AND cancel_requested = 0""",
                 (
                     JobState.RUNNING.value,
-                    owner_id,
+                    claimed_by,
                     lease_until,
                     job_id,
                     JobState.QUEUED.value,
@@ -192,7 +202,6 @@ class SQLiteJobStore:
         completed_span_count: int,
         continuation_token: str | None,
         last_artifact_id: str | None,
-        pause: bool = True,
     ) -> DurableJob:
         _validate_checkpoint_arguments(
             job_id,
@@ -205,15 +214,10 @@ class SQLiteJobStore:
         with self._transaction() as connection:
             job = self._owned(connection, job_id, owner_id)
             _validate_checkpoint_scope(job, stage, completed_span_count)
-            state = JobState.PAUSED if pause else JobState.RUNNING
             connection.execute(
-                """UPDATE analysis_jobs SET state = ?, owner_id = ?, lease_expires_at = ?,
-                   checkpoint_stage = ?, completed_span_count = ?, continuation_token = ?,
-                   last_artifact_id = ? WHERE job_id = ?""",
+                """UPDATE analysis_jobs SET checkpoint_stage = ?, completed_span_count = ?,
+                   continuation_token = ?, last_artifact_id = ? WHERE job_id = ?""",
                 (
-                    state.value,
-                    None if pause else owner_id,
-                    None if pause else job.lease_expires_at,
                     stage.value,
                     completed_span_count,
                     continuation_token,
@@ -283,6 +287,18 @@ class SQLiteJobStore:
             )
             return self._required(connection, job_id)
 
+    def release(self, job_id: str, *, owner_id: str) -> DurableJob:
+        """Return an owned running job to paused, or cancelled if that was requested."""
+        with self._transaction() as connection:
+            job = self._owned(connection, job_id, owner_id)
+            state = JobState.CANCELLED if job.cancel_requested else JobState.PAUSED
+            connection.execute(
+                "UPDATE analysis_jobs SET state = ?, owner_id = NULL, lease_expires_at = NULL "
+                "WHERE job_id = ?",
+                (state.value, job_id),
+            )
+            return self._required(connection, job_id)
+
     def recover_stale_leases(self, *, now: float | None = None) -> int:
         timestamp = time.time() if now is None else float(now)
         with self._transaction() as connection:
@@ -326,12 +342,9 @@ class SQLiteJobStore:
         _identifier(job_id, "job_id")
         _identifier(owner_id, "owner_id")
         job = self._required(connection, job_id)
-        if (
-            job.state is not JobState.RUNNING
-            or job.owner_id != owner_id
-            or job.lease_expires_at is None
-            or job.lease_expires_at <= time.time()
-        ):
+        # An expired lease still belongs to its claim until recovery clears it, so
+        # a run survives the computer's sleep. The token keeps later claims apart.
+        if job.state is not JobState.RUNNING or job.owner_id != owner_id:
             raise JobConflictError("job is not actively leased by this owner")
         return job
 

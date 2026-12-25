@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 import hashlib
 from pathlib import Path
+import sys
 
 from notewitness.analysis.media_probe import FFprobeMediaProbe
 from notewitness.analysis.runs.integration import integrate_completed_run
@@ -33,12 +34,12 @@ from notewitness.projects.store import ProjectStore
 
 from .jobs import (
     WorkbenchJobKind,
-    WorkbenchProcessingError,
 )
 from .runtime_config import (
     AnalysisProfile,
     AnalysisProviderProfile,
     TranscriptionProfile,
+    WorkbenchRunCancelled,
     WorkbenchRuntimeConfigurationError,
     analysis_parameters,
     analysis_profile,
@@ -58,10 +59,6 @@ _COMPLETE_PASS_MODALITIES = (
     "note_transcription",
     "instrument_diarization",
 )
-
-
-class WorkbenchRunCancelled(WorkbenchProcessingError):
-    """The durable GUI job requested cancellation between local stages."""
 
 
 class LocalWorkbenchExecutor:
@@ -196,7 +193,18 @@ class LocalWorkbenchExecutor:
                 self._analyze(
                     source_id, cancellation_requested, report_progress,
                     run_token=_workbench_run_token(job_id, step, attempt),
+                    start_percent=56 if "transcription" in requested else 8,
                 )
+            # Also after a recovery: the interrupted attempt may have stopped here.
+            for linked in (
+                align_speech_to_anonymous_speakers(self.project_root),
+                suggest_practice_relations(str(self.project_root)),
+            ):
+                if linked.skipped_reason:
+                    print(
+                        f"notewitness-workbench: {linked.skipped_reason}",
+                        file=sys.stderr, flush=True,
+                    )
             mark_step_completed(step)
             if index + 1 < len(remaining):
                 report_progress(52, "Speech evidence saved; preparing music analysis")
@@ -216,7 +224,7 @@ class LocalWorkbenchExecutor:
             raise WorkbenchRuntimeConfigurationError("transcription_runtime_not_ready")
         report_progress(8, "Transcribing speech with the approved local checkpoint")
         profile = self.transcription
-        _require_checkpoint_identity(profile)
+        _require_checkpoint_identity(profile, cancellation_requested)
         try:
             LocalTranscriptionRuntime(
                 media_probe=FFprobeMediaProbe(profile.ffprobe),
@@ -234,9 +242,8 @@ class LocalWorkbenchExecutor:
                 cancellation_requested=cancellation_requested,
             )
         finally:
+            # Not cancellable: this check also counts for a run that was stopped.
             _require_checkpoint_identity(profile)
-        align_speech_to_anonymous_speakers(self.project_root)
-        suggest_practice_relations(str(self.project_root))
         report_progress(48, "Speech suggestions saved for human review")
 
     def _analyze(
@@ -246,13 +253,16 @@ class LocalWorkbenchExecutor:
         report_progress: Callable[[int, str], None],
         *,
         run_token: str,
+        start_percent: int,
     ) -> None:
         if self.analysis is None:
             raise WorkbenchRuntimeConfigurationError("analysis_runtime_not_ready")
         profile = self.analysis
         _, source, relative = resolve_media_source(str(self.project_root), source_id)
         media_path = self.project_root.joinpath(*relative.parts)
-        media_sha256, media_size = stable_file_identity(media_path)
+        media_sha256, media_size = stable_file_identity(
+            media_path, cancellation_requested
+        )
         if media_sha256 != source.get("sha256"):
             raise WorkbenchRuntimeConfigurationError("media_checksum_changed")
         media = LocalAnalysisSource(source_id, media_path, media_sha256, media_size)
@@ -262,7 +272,7 @@ class LocalWorkbenchExecutor:
             for provider in profile.providers
         )
         report_progress(
-            56 if self.transcription else 8,
+            start_percent,
             "Detecting speakers, instruments, notes, pitch, and activity locally",
         )
         LocalAnalysisRuntime().run(
@@ -275,8 +285,6 @@ class LocalWorkbenchExecutor:
             ),
             cancellation_requested=cancellation_requested,
         )
-        align_speech_to_anonymous_speakers(self.project_root)
-        suggest_practice_relations(str(self.project_root))
         report_progress(96, "Music and teaching suggestions saved for human review")
 
     def _analysis_step(
@@ -295,6 +303,7 @@ class LocalWorkbenchExecutor:
             timeout_seconds=provider.timeout_seconds,
             score=profile.score,
             score_license=profile.score_license,
+            ffmpeg=profile.ffmpeg,
         )
         adapter = LocalAnalysisCLIAdapter(
             provider.tool,
@@ -360,9 +369,12 @@ def _recover_completed_workbench_run(
     return False
 
 
-def _require_checkpoint_identity(profile: TranscriptionProfile) -> None:
+def _require_checkpoint_identity(
+    profile: TranscriptionProfile,
+    cancellation_requested: Callable[[], bool] | None = None,
+) -> None:
     current_sha256, current_size = stable_file_identity(
-        profile.settings.model_checkpoint
+        profile.settings.model_checkpoint, cancellation_requested
     )
     if (
         current_sha256 != profile.checkpoint_sha256

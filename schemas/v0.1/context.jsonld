@@ -1,6 +1,7 @@
 {
   "@context": {
     "@version": 1.1,
+    "@vocab": "urn:notewitness:vocabulary:",
     "nw": "urn:notewitness:vocabulary:",
     "id": "@id",
     "type": "@type",

@@ -1,48 +1,50 @@
-/* Base: paper, type defaults, focus, and shared utilities. */
+/* Base: type defaults, focus, and shared utilities. */
 
 *, *::before, *::after { box-sizing: border-box; }
 
 html, body {
   height: 100%;
   margin: 0;
-  background: var(--paper);
+  background: var(--bench);
   color: var(--ink);
-  font: 400 var(--t-ui) / var(--lh-ui) var(--sans);
+  font: 400 var(--t-ui) / 1.4 var(--sans);
   font-kerning: normal;
   font-variant-numeric: tabular-nums;
   -webkit-font-smoothing: antialiased;
-  text-rendering: optimizeLegibility;
 }
 
-::selection { background: var(--selection); color: var(--ink); }
+::selection { background: var(--marker); color: var(--on-marker); }
 
 h1, h2, h3, p, blockquote, dd { overflow-wrap: anywhere; }
-h1, h2, h3 { margin: 0; font-weight: inherit; }
-p { margin: 0; }
-a { color: inherit; text-decoration-color: var(--rule-strong); text-underline-offset: .2em; }
-a:hover { text-decoration-color: currentColor; }
+h1, h2, h3 { margin: 0; font-size: inherit; font-weight: 650; }
+p, blockquote, dl, dd { margin: 0; }
+a { color: inherit; text-underline-offset: .2em; }
 
 button, input, select, textarea { margin: 0; color: inherit; font: inherit; letter-spacing: inherit; }
 button { padding: 0; border: 0; background: none; cursor: pointer; }
 button:disabled, select:disabled, input:disabled, textarea:disabled { cursor: not-allowed; }
 
-:focus-visible {
-  outline: 2px solid var(--focus);
-  outline-offset: 2px;
-  border-radius: var(--r-1);
-}
+:focus-visible { outline: 3px solid var(--ink); outline-offset: 2px; border-radius: var(--r); }
 
 kbd {
   display: inline-grid;
-  min-width: 1.6em;
-  height: 1.6em;
+  min-width: 1.7em;
+  height: 1.7em;
   place-items: center;
-  padding: 0 .3em;
-  border: 1px solid var(--rule-strong);
-  border-bottom-width: 2px;
-  border-radius: var(--r-1);
-  color: var(--ink-2);
-  font: 600 10.5px / 1 var(--sans);
+  padding: 0 .35em;
+  border: 1px solid var(--edge);
+  border-radius: var(--r);
+  font: 600 11px / 1 var(--sans);
+}
+
+/* The marker: one stroke for the selected span, wherever it shows up. */
+.marked {
+  padding: .08em .18em;
+  margin: 0 -.18em;
+  background: var(--marker);
+  color: var(--on-marker);
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
 }
 
 /* Utilities. */
@@ -51,7 +53,6 @@ kbd {
   width: 1px;
   height: 1px;
   overflow: hidden;
-  clip: rect(0 0 0 0);
   clip-path: inset(50%);
   white-space: nowrap;
 }
@@ -59,32 +60,22 @@ kbd {
 .skip-link {
   position: fixed;
   z-index: 100;
-  top: var(--s-3);
-  left: var(--s-3);
+  top: var(--s-2);
+  left: var(--s-2);
   padding: var(--s-2) var(--s-3);
   background: var(--ink);
-  color: var(--paper);
+  color: var(--on-ink);
   font-weight: 650;
   transform: translateY(-200%);
 }
 .skip-link:focus { transform: none; }
 
 /* Before the workbench renders, and when it cannot. */
-.loading-state, .fatal-state {
-  max-width: 34rem;
-  margin: 20vh auto 0;
-  padding: 0 var(--s-6);
-  color: var(--ink-2);
-}
-.loading-state { font: italic 400 var(--t-read) / var(--lh-read) var(--serif); }
-.fatal-state .kicker { margin-bottom: var(--s-2); color: var(--rubric); }
-.fatal-state h1 {
-  margin-bottom: var(--s-3);
-  color: var(--ink);
-  font: 400 var(--t-h1) / var(--lh-tight) var(--serif);
-  letter-spacing: -.015em;
-}
-.fatal-state p { margin-bottom: var(--s-6); }
+.loading-state, .fatal-state { max-width: 36rem; margin: 18vh auto 0; padding: 0 var(--s-6); }
+.loading-state { color: var(--ink-2); font-size: var(--t-body); }
+.fatal-state .kicker { margin-bottom: var(--s-2); color: var(--alert); font-weight: 650; }
+.fatal-state h1 { margin-bottom: var(--s-3); font-size: var(--t-title); line-height: 1.2; }
+.fatal-state p { margin-bottom: var(--s-5); font-size: var(--t-body); line-height: 1.5; }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
@@ -93,11 +84,4 @@ kbd {
     scroll-behavior: auto !important;
     transition-duration: .01ms !important;
   }
-}
-
-/* Timecodes are set like edition line numbers: serif lining tabular figures. */
-.time-button:not(.source-span-play, .source-start), .entry-end, .tick-scale, .dual-clocks b, [data-clock], .source-span-times,
-.tc, .count-label, .workspace-tab .n, .panel-title .kicker, [data-bpm], [data-record-duration] {
-  font-family: var(--serif);
-  font-variant-numeric: lining-nums tabular-nums;
 }

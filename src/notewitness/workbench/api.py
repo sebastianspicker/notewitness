@@ -20,15 +20,15 @@ from notewitness.lessons.evidence_review import (
     reject_relation_suggestion,
     revise_evidence_annotation,
     set_practice_task_completed,
+    withdraw_evidence_decision,
 )
 from notewitness.lessons.music_export import (
     MusicExportFormat,
     SymbolicMusicExportService,
 )
-from notewitness.lessons.review_rules import ReviewError
+from notewitness.lessons.review_rules import EvidenceLayer, ReviewError
 from notewitness.lessons.transcript_export import (
     TranscriptEvidenceExportService,
-    TranscriptEvidenceLayer,
     TranscriptExportError,
 )
 from notewitness.projects.store import ProjectStoreError
@@ -111,6 +111,17 @@ class WorkbenchApiMixin:
         )
         self._json(HTTPStatus.CREATED, asdict(result))
 
+    def _withdraw_review(self) -> None:
+        request = self._json_request()
+        result = withdraw_evidence_decision(
+            str(self.server.project_root),
+            event_id=required_string(request, "event_id"),
+            author_id=required_string(request, "author_id"),
+            reason=required_string(request, "reason"),
+            expected_sha256=required_string(request, "project_sha256"),
+        )
+        self._json(HTTPStatus.CREATED, asdict(result))
+
     def _reject_relation_review(self) -> None:
         request = self._json_request()
         result = reject_relation_suggestion(
@@ -154,7 +165,7 @@ class WorkbenchApiMixin:
             author_id=required_string(request, "author_id"),
             actor_id=required_string(request, "actor_id"),
             reason=required_string(request, "reason"),
-            replacement_text=required_string(request, "replacement_text"),
+            replacement_text=optional_string(request, "replacement_text"),
             expected_sha256=required_string(request, "project_sha256"),
         )
         self._json(HTTPStatus.CREATED, asdict(result))
@@ -209,7 +220,8 @@ class WorkbenchApiMixin:
     def _export_music(self) -> None:
         payload = self._json_request()
         expected = {
-            "acknowledge_export_losses", "authorize_local_export", "filename", "format", "source_id"
+            "acknowledge_export_losses", "authorize_local_export", "evidence_layer", "filename",
+            "format", "source_id",
         }
         if set(payload) != expected:
             raise RequestError("Music export request has unknown or missing fields.")
@@ -223,6 +235,7 @@ class WorkbenchApiMixin:
             rights_authorized=authorized,
             loss_preview_acknowledged=acknowledged,
             source_id=required_string(payload, "source_id"),
+            evidence_layer=EvidenceLayer(required_string(payload, "evidence_layer")),
         )
         self._json(HTTPStatus.CREATED, _music_export_response(result))
 
@@ -251,7 +264,7 @@ class WorkbenchApiMixin:
                 export_format=TranscriptExportFormat(required_string(payload, "format")),
                 filename=required_string(payload, "filename"),
                 source_id=required_string(payload, "source_id"),
-                evidence_layer=TranscriptEvidenceLayer(required_string(payload, "evidence_layer")),
+                evidence_layer=EvidenceLayer(required_string(payload, "evidence_layer")),
                 rights_authorized=authorized,
                 loss_preview_acknowledged=acknowledged,
                 visible_timestamps=visible,

@@ -24,6 +24,11 @@ stage, and emits one bounded v1 stdout object. If an optional runtime is missing
 or a local artifact is malformed, it writes a bounded error to stderr and exits
 2. It never emits a partial result and never makes a network request.
 
+The Basic Pitch, pyannote, and MT3 bridges drop events outside the requested
+spans, cut events that cross a border, and report both counts in a diagnostic.
+Confidence, amplitude, frequency, and pitch bends are rounded to four decimals. A
+response is limited to 8 MiB; analyse a shorter span if a result exceeds it.
+
 Model artifacts may be owner-private regular files or an owner-private,
 symlink-free directory tree (needed by local pyannote Community-1 clones). The
 host hashes every relative path and file byte before startup approval and again
@@ -39,9 +44,11 @@ host-supplied `model.path` unchanged to the locally installed
 MIDI note hypotheses. The official event tuple's amplitude is emitted as
 `amplitude`, never miscast as confidence, and pitch bends are emitted as finite
 `pitch_bend_values` with `pitch_bend_unit` set to the explicit provider value
-`basic-pitch:semitone-offset`. No velocity is synthesized, because the event
-tuple does not document one. The provider stays unavailable until you install its
-runtime locally.
+`basic-pitch:semitone-offset`. Basic Pitch counts bends in thirds of a semitone;
+the bridge divides them by three. A note keeps at most 32 evenly spaced bend
+points, and a diagnostic says when points were left out. No velocity is
+synthesized, because the event tuple does not document one. The provider stays
+unavailable until you install its runtime locally.
 
 ## pyannote
 

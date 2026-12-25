@@ -27,6 +27,7 @@ function clone(value) {
 function visibleLaneKinds(snapshot) {
   const primary = new Set([
     "activity",
+    "research",
     "transcript",
     "performance",
     "score",
@@ -66,7 +67,6 @@ function demoState(snapshot, activePanel = "review", activeReviewId = "") {
       },
     },
     query: "",
-    recorder: null,
     reviewKind: "all",
     tempo: 72,
     tuner: null,

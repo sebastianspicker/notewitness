@@ -2,23 +2,22 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
-import hashlib
 from typing import Any
-from uuid import uuid4
 
-from notewitness.core.evidence.contract import is_human_evidence_author
 from notewitness.lessons.actors import (
     MAX_ACTOR_FIELD_CHARS,
     TranscriptReviewError,
+)
+from notewitness.lessons.evidence_review import (
+    AcceptedSuggestion,
+    append_acceptances,
 )
 from notewitness.lessons.review_rules import (
     MAX_REPLACEMENT_TEXT_CHARS,
     MAX_REVIEW_REASON_CHARS,
     ReviewError,
-    require_evidence_not_decided,
+    index,
 )
 from notewitness.projects.store import ProjectStore
 
@@ -84,111 +83,42 @@ def accept_transcript_events(
         raise TranscriptReviewError(
             f"Review reason exceeds {MAX_REVIEW_REASON_CHARS} characters."
         )
-    accepted_ids: list[str] = []
-    revision_ids: list[str] = []
+    appended: list[tuple[str, str]] = []
 
     def append(payload: dict[str, Any]) -> None:
-        actors = {item["id"]: item for item in _collection(payload, "actors")}
-        if not is_human_evidence_author(actors.get(author_id)):
-            raise TranscriptReviewError(
-                "Review requires an explicit human project actor."
-            )
-        events = _collection(payload, "events")
-        events_by_id = {item["id"]: item for item in events}
-        generators = {item["id"]: item for item in _collection(payload, "generators")}
-        already_accepted = {
-            body.get("source_suggestion_id")
-            for event in events
-            if event.get("review_status") == "human_accepted"
-            and isinstance((body := event.get("body")), dict)
-        }
-        human_generator_id = _human_generator_id(author_id)
-        if human_generator_id not in generators:
-            _collection(payload, "generators").append(
-                {
-                    "id": human_generator_id,
-                    "kind": "human",
-                    "name": "Local transcript review",
-                    "version": "1",
-                }
-            )
+        events = index(payload, "events")
         for decision in decisions:
-            source = events_by_id.get(decision.event_id)
+            source = events.get(decision.event_id)
             if source is None:
                 raise TranscriptReviewError(
                     f"Machine transcript event {decision.event_id!r} was not found."
                 )
-            generator = generators.get(str(source.get("generator_id")))
-            if (
-                source.get("type") != "speech"
-                or source.get("review_status") != "machine_suggested"
-                or source.get("layer") != "normalized_hypothesis"
-                or generator is None
-                or generator.get("kind") != "machine"
-            ):
+            if source.get("type") not in {"speech", "speech_over_music"}:
                 raise TranscriptReviewError(
                     "Only normalized machine speech suggestions can be accepted."
                 )
-            if decision.event_id in already_accepted:
-                raise TranscriptReviewError("Transcript suggestion was already accepted.")
-            try:
-                require_evidence_not_decided(payload, decision.event_id)
-            except ReviewError as error:
-                raise TranscriptReviewError(str(error)) from error
-            effective_actor_id = decision.actor_id or str(source.get("actor_id"))
-            if effective_actor_id not in actors:
-                raise TranscriptReviewError("Accepted speaker is not a project actor.")
-            source_body = source.get("body")
-            if not isinstance(source_body, dict):
-                raise TranscriptReviewError("Transcript suggestion body is malformed.")
-            body = dict(source_body)
-            body["source_suggestion_id"] = decision.event_id
-            if decision.replacement_text is not None:
-                body["value"] = decision.replacement_text.strip()
-            token = uuid4().hex
-            accepted_id = f"event:accepted-{token}"
-            revision_id = f"revision:adjudicate-{token}"
-            events.append(
-                {
-                    **source,
-                    "id": accepted_id,
-                    "actor_id": effective_actor_id,
-                    "body": body,
-                    "generator_id": human_generator_id,
-                    "layer": "accepted_annotation",
-                    "confidence": {"kind": "human_review"},
-                    "review_status": "human_accepted",
-                }
+        appended.extend(
+            append_acceptances(
+                payload,
+                tuple(
+                    AcceptedSuggestion(
+                        item.event_id,
+                        item.actor_id,
+                        item.replacement_text and item.replacement_text.strip(),
+                    )
+                    for item in decisions
+                ),
+                author_id=author_id,
+                reason=normalized_reason,
             )
-            _collection(payload, "revisions").append(
-                {
-                    "id": revision_id,
-                    "record_id": accepted_id,
-                    "parent_revision_ids": [],
-                    "author_id": author_id,
-                    "timestamp": datetime.now(UTC).isoformat(),
-                    "operation": "adjudicate",
-                    "reason": normalized_reason,
-                }
-            )
-            accepted_ids.append(accepted_id)
-            revision_ids.append(revision_id)
+        )
 
-    snapshot = ProjectStore(project_root).mutate(append)
+    try:
+        snapshot = ProjectStore(project_root).mutate(append)
+    except ReviewError as exc:
+        raise TranscriptReviewError(str(exc)) from exc
     return TranscriptReviewResult(
-        accepted_event_ids=tuple(accepted_ids),
-        revision_ids=tuple(revision_ids),
+        accepted_event_ids=tuple(event_id for event_id, _revision_id in appended),
+        revision_ids=tuple(revision_id for _event_id, revision_id in appended),
         project_sha256=snapshot.sha256,
     )
-
-
-def _human_generator_id(author_id: str) -> str:
-    digest = hashlib.sha256(author_id.encode("utf-8")).hexdigest()[:20]
-    return f"generator:human-review-{digest}"
-
-
-def _collection(payload: Mapping[str, Any], name: str) -> list[dict[str, Any]]:
-    value = payload.get(name)
-    if not isinstance(value, list) or any(not isinstance(item, dict) for item in value):
-        raise TranscriptReviewError(f"Project collection {name!r} is malformed.")
-    return value

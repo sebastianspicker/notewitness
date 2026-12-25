@@ -1,5 +1,12 @@
 import { encodeId, itemSource, list } from "/assets/ui/value_utils.mjs";
 
+export const LIST_PAGE = 200;
+
+/** Long lists are shown in steps; the selected entry is always part of it. */
+export function shownItems(state, items, selected = -1) {
+  return items.slice(0, Math.max(state.listLimit || LIST_PAGE, selected + 20));
+}
+
 export function reviewItems(state) {
   return filterItems(state, state.data?.lesson?.transcript_suggestions, true);
 }

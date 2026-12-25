@@ -43,6 +43,7 @@ class TimelineItem:
     accessibility_label: str
     review_status: str
     playback: PlaybackIntent | None
+    review_event_id: str | None = None
 
     def __post_init__(self) -> None:
         if not self.accessibility_label.strip():
@@ -71,13 +72,13 @@ class TimelineViewModel:
 
 def _timeline_lanes(notes: LessonNotes) -> tuple[TimelineLane, ...]:
     return (
-        _lane("source", TimelineLaneKind.SOURCE, "Source and playback", "1", _source_timeline_items(notes)),
-        _lane("activity", TimelineLaneKind.ACTIVITY, "Speech and music activity", "2", _activity_items(notes)),
-        _lane("transcript", TimelineLaneKind.TRANSCRIPT, "Full speech and music transcript", "3", _transcript_items(notes)),
-        _lane("performance", TimelineLaneKind.PERFORMANCE, "Pitch, notes, beats, and performance evidence", "4", _performance_items(notes)),
-        _lane("score", TimelineLaneKind.SCORE, "Score and musical time", "5", _score_items(notes)),
-        _lane("episodes", TimelineLaneKind.EPISODES, "Pedagogical episodes and relations", "6", _episode_items(notes)),
-        _lane("research", TimelineLaneKind.RESEARCH, "Codes, memos, and interpretations", "7", _research_items(notes)),
+        _lane("source", TimelineLaneKind.SOURCE, "Recording", "1", _source_timeline_items(notes)),
+        _lane("activity", TimelineLaneKind.ACTIVITY, "Activity", "2", _activity_items(notes)),
+        _lane("research", TimelineLaneKind.RESEARCH, "To review", "3", _research_items(notes)),
+        _lane("transcript", TimelineLaneKind.TRANSCRIPT, "Transcript", "4", _transcript_items(notes)),
+        _lane("performance", TimelineLaneKind.PERFORMANCE, "Notes, pitch", "5", _performance_items(notes)),
+        _lane("score", TimelineLaneKind.SCORE, "Score", "6", _score_items(notes)),
+        _lane("episodes", TimelineLaneKind.EPISODES, "Links", "7", _episode_items(notes)),
     )
 
 
@@ -192,6 +193,7 @@ def _research_items(notes: LessonNotes) -> tuple[TimelineItem, ...]:
                     ),
                     review_status=entry.review_status,
                     playback=PlaybackIntent.from_anchor(anchor),
+                    review_event_id=entry.event_id,
                 )
                 for entry in notes.transcript_suggestions
                 for anchor in entry.anchors

@@ -16,96 +16,66 @@ TOUR = (
     (
         "review-queue.png",
         "Review queue",
-        "Machine suggestions wait here until a named person accepts, revises, "
-        "or rejects them. The source span, generator, confidence, and rights "
-        "record stay beside the decision.",
+        "Suggestions wait here until a person accepts, revises, or rejects "
+        "them. The chosen span is marked in the tracks, in the list, and "
+        "beside the decision.",
     ),
     (
         "review-decision.png",
-        "Decision feedback",
-        "Accepting appends a decision, advances the queue, and records the "
-        "outcome in a browser-session log. Original machine output is never "
-        "overwritten.",
+        "After a decision",
+        "The accepted suggestion turns into a solid block and the next one is "
+        "selected. The original suggestion is kept.",
     ),
     (
         "transcript.png",
-        "Full transcript",
-        "Speech, notes, pitch, music, and overlap sit on one chronological "
-        "evidence record with an explicitly attributed actor.",
+        "Transcript",
+        "Speech, notes, pitch, and music in the order they were heard, each "
+        "with its time and the person it belongs to.",
     ),
     (
         "lesson-notes.png",
         "Lesson notes",
-        "An evidence-backed projection of the teaching sequence, practice "
-        "tasks, and exports.",
+        "Key moments, feedback, practice tasks, and bookmarks, each with the "
+        "time it refers to.",
     ),
     (
         "dark-theme.png",
         "Dark theme",
-        "The same source-first layout in a low-light palette.",
+        "The same layout for dark rooms.",
     ),
     (
         "mobile-review.png",
-        "Narrow layout",
-        "The review flow stays usable on a phone-sized viewport.",
+        "Phone",
+        "The decision comes first and playback stays at the bottom edge.",
     ),
 )
 
 STYLES = """
-  :root { color-scheme: light; }
-  body {
-    margin: 0;
-    background: var(--paper);
-    color: var(--ink);
-    font: 14px / 1.5 var(--sans);
-    -webkit-font-smoothing: antialiased;
+  body { margin: 0; background: var(--surface); color: var(--ink); font: var(--t-body) / 1.5 var(--sans); }
+  .tour-header { background: var(--bench); }
+  .tour-header > div, .tour-page { box-sizing: border-box; max-width: 1240px; margin: 0 auto; padding: 0 var(--s-6); }
+  .tour-header > div { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-3); min-height: 64px; }
+  .tour-header img { width: 28px; height: 28px; }
+  .tour-title { margin: 0; font-size: var(--t-title); font-weight: 650; }
+  .tour-demo-link { margin-left: auto; color: var(--ink); font-weight: 600; text-underline-offset: .22em; }
+  .tour-lede { max-width: var(--measure); margin: var(--s-8) 0; }
+  .tour-shot { display: grid; grid-template-columns: 240px minmax(0, 1fr); gap: var(--s-6); margin: 0; padding: var(--s-6) 0; border-top: 1px solid var(--line); }
+  .tour-shot img { display: block; width: 100%; height: auto; outline: 1px solid var(--edge); }
+  .tour-shot img.is-narrow { max-width: 390px; }
+  .tour-shot strong { display: block; font-size: var(--t-read); }
+  .tour-foot { max-width: var(--measure); margin: 0; padding: var(--s-6) 0 var(--s-8); border-top: 1px solid var(--line); color: var(--ink-3); font-size: var(--t-sm); }
+  @media (max-width: 760px) {
+    .tour-header > div, .tour-page { padding-inline: var(--s-4); }
+    .tour-shot { grid-template-columns: minmax(0, 1fr); gap: var(--s-3); }
   }
-  .tour-page { max-width: 1120px; margin: 0 auto; padding: 32px 24px 64px; }
-  .tour-header { display: flex; align-items: center; gap: 14px; }
-  .tour-header img { width: 40px; height: 40px; }
-  .tour-eyebrow {
-    margin: 0;
-    color: var(--ink-3);
-    font-size: 11px;
-    letter-spacing: .14em;
-    text-transform: uppercase;
-  }
-  .tour-title { margin: 2px 0 0; font: 500 1.75rem / 1.15 var(--serif); letter-spacing: -.02em; }
-  .tour-lede { max-width: 68ch; margin: 20px 0 8px; color: var(--ink-2); font-size: 15px; }
-  .tour-demo-link { display: inline-block; margin: 4px 0 28px; color: var(--ink); font-weight: 600; }
-  .tour-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
-    gap: 28px;
-    margin: 0;
-  }
-  .tour-shot { margin: 0; }
-  .tour-shot img {
-    display: block;
-    width: 100%;
-    height: auto;
-    border: 1px solid var(--rule-strong);
-    border-radius: var(--r-2);
-    background: var(--paper);
-  }
-  .tour-shot figcaption { margin-top: 10px; color: var(--ink-2); font-size: 13px; }
-  .tour-shot figcaption strong { color: var(--ink); font-weight: 650; }
-  .tour-foot {
-    margin-top: 40px;
-    padding-top: 16px;
-    border-top: 1px solid var(--rule);
-    color: var(--ink-3);
-    font-size: 12px;
-  }
-  .tour-foot a { color: var(--ink); }
 """
 
 
 def main() -> int:
     figures = "\n".join(
         f"""      <figure class="tour-shot">
-        <img src="./assets/screenshots/{name}" alt="{html.escape(title)}: {html.escape(caption)}">
-        <figcaption><strong>{html.escape(title)}.</strong> {html.escape(caption)}</figcaption>
+        <figcaption><strong>{html.escape(title)}</strong> {html.escape(caption)}</figcaption>
+        <img src="./assets/screenshots/{name}" alt="Screenshot: {html.escape(title)}"{' class="is-narrow"' if name.startswith("mobile") else ""}>
       </figure>"""
         for name, title, caption in TOUR
     )
@@ -115,37 +85,31 @@ def main() -> int:
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="color-scheme" content="light">
-    <meta name="theme-color" content="#f5f2ea">
+    <meta name="theme-color" content="#e2e2e2">
     <meta http-equiv="Content-Security-Policy"
       content="default-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; img-src 'self' data:; media-src 'none'; style-src 'self' 'unsafe-inline'">
     <meta name="description" content="Screenshot tour of the NoteWitness workbench rendered from a synthetic lesson.">
-    <title>NoteWitness · screenshot tour</title>
+    <title>Screenshot tour of NoteWitness</title>
     <link rel="icon" href="./assets/notewitness-mark.svg" type="image/svg+xml">
     <link rel="stylesheet" href="./assets/styles/tokens.css">
     <style>{STYLES}</style>
   </head>
   <body>
+    <header class="tour-header"><div>
+      <img src="./assets/notewitness-mark.svg" alt="">
+      <h1 class="tour-title">NoteWitness: Screenshot tour</h1>
+      <a class="tour-demo-link" href="./index.html">Open the demo</a>
+    </div></header>
     <main class="tour-page">
-      <header class="tour-header">
-        <img src="./assets/notewitness-mark.svg" alt="">
-        <div>
-          <p class="tour-eyebrow">NoteWitness</p>
-          <h1 class="tour-title">Screenshot tour</h1>
-        </div>
-      </header>
       <p class="tour-lede">
-        Captures from the interactive mock-data demo, rendered by the production
-        workbench interface over a deterministic synthetic violin lesson.
-        They show the review workflow only, and contain no private lesson data.
+        These pictures come from the demo, which shows the real workbench interface
+        with a made-up violin lesson. They contain no private lesson data.
       </p>
-      <a class="tour-demo-link" href="./index.html">Open the interactive demo →</a>
-      <section class="tour-grid">
 {figures}
-      </section>
       <p class="tour-foot">
-        Screenshots show the synthetic fixture that ships with the repository.
-        They are not evidence of model quality, browser coverage, or readiness
-        for private lesson data. NoteWitness is licensed AGPL-3.0-or-later.
+        The pictures show the interface only. They say nothing about the quality of
+        transcription models or about browser support. NoteWitness is licensed
+        AGPL-3.0-or-later.
       </p>
     </main>
   </body>

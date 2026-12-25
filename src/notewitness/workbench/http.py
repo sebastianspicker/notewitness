@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 import contextlib
 import hmac
 from http import HTTPStatus
@@ -12,6 +13,7 @@ import socket
 import sqlite3
 import sys
 import threading
+import time
 from urllib.parse import unquote, urlsplit
 
 from notewitness.analysis.local_tools.contracts import LocalToolError
@@ -21,8 +23,10 @@ from notewitness.lessons.music_export import MusicExportError
 from notewitness.lessons.review_rules import ReviewError
 from notewitness.projects.artifacts import LocalArtifactError
 from notewitness.projects.media import MediaIngestError
+from notewitness.projects.private_fs import content_stat_identity, is_owner_private
 from notewitness.projects.store import (
     ProjectConflictError,
+    ProjectSnapshot,
     ProjectStore,
     ProjectStoreError,
 )
@@ -111,10 +115,11 @@ class WorkbenchRequestHandler(
         path = self._request_path()
         if path is None:
             return
-        try:
-            self._dispatch_post(path)
-        except _POST_ERRORS as exc:
-            self._post_error(exc)
+        with self.server.running_change():
+            try:
+                self._dispatch_post(path)
+            except _POST_ERRORS as exc:
+                self._post_error(exc)
 
     def _post_error(self, error: Exception) -> None:
         for error_types, status, code in _POST_ERROR_RESPONSES:
@@ -130,6 +135,7 @@ class WorkbenchRequestHandler(
             "/api/review/relations/accept": self._accept_relation_review,
             "/api/review/relations/reject": self._reject_relation_review,
             "/api/review/revise": self._revise_annotation,
+            "/api/review/withdraw": self._withdraw_review,
             "/api/bookmarks": self._create_bookmark,
             "/api/actors": self._create_actor,
             "/api/practice": self._update_practice,
@@ -150,7 +156,10 @@ class WorkbenchRequestHandler(
 
     def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
         method = self.command if self.command in {"GET", "HEAD", "POST"} else "OTHER"
-        route = coarse_log_route(urlsplit(self.path).path)
+        try:
+            route = coarse_log_route(urlsplit(self.path).path)
+        except ValueError:
+            route = "/:invalid"
         safe_code = str(code) if isinstance(code, int) or str(code).isdigit() else "-"
         safe_size = str(size) if isinstance(size, int) or str(size).lstrip("-").isdigit() else "-"
         sys.stderr.write(f"notewitness-workbench: {method} {route} {safe_code} {safe_size}\n")
@@ -230,7 +239,7 @@ class WorkbenchRequestHandler(
         if require_origin:
             origin = self.headers.get("Origin")
             token = self.headers.get("X-NoteWitness-CSRF")
-            if origin not in self.server.allowed_origins or not secrets.compare_digest(token or "", self.server.csrf_token):
+            if origin not in self.server.allowed_origins or not _same_token(token, self.server.csrf_token):
                 self._json_error(HTTPStatus.FORBIDDEN, "origin_or_csrf_rejected")
                 return False
         return True
@@ -308,14 +317,26 @@ class WorkbenchRequestHandler(
         self._bytes(HTTPStatus.OK, body, content_type, send_body=send_body)
 
 
+def _same_token(received: str | None, expected: str) -> bool:
+    # compare_digest raises on text outside ASCII.
+    return (
+        received is not None
+        and received.isascii()
+        and secrets.compare_digest(received, expected)
+    )
+
+
 class LocalWorkbenchServer(ThreadingHTTPServer):
     """HTTP server carrying immutable project and origin configuration."""
 
     daemon_threads = True
-    allow_reuse_address = False
+    # A restart may use its port at once; a port in use by a listener stays refused.
+    allow_reuse_address = True
+    allow_reuse_port = False
     maximum_concurrent_requests = 32
     request_io_timeout_seconds = 30.0
     request_header_deadline_seconds = 10.0
+    change_shutdown_wait_seconds = 10.0
 
     def __init__(
         self,
@@ -339,6 +360,10 @@ class LocalWorkbenchServer(ThreadingHTTPServer):
         )
         self.media_verification_lock = threading.Lock()
         self.media_verifications: dict[str, tuple[tuple[int, ...], str]] = {}
+        self.stopping = threading.Event()
+        self._changes = threading.Condition()
+        self._running_changes = 0
+        self._snapshot_cache: tuple[tuple[int, ...], ProjectSnapshot] | None = None
         self.assets_root = Path(__file__).with_name("assets")
         _require_assets(self.assets_root)
         if runtime_config_path is not None and processing_executor is not None:
@@ -374,10 +399,51 @@ class LocalWorkbenchServer(ThreadingHTTPServer):
             self._request_slots.release()
 
     def server_close(self) -> None:
-        if not self._processing_closed:
-            self.processing.close()
-            self._processing_closed = True
-        super().server_close()
+        self.stopping.set()
+        try:
+            self._wait_for_changes()
+            if not self._processing_closed:
+                self.processing.close()
+                self._processing_closed = True
+        finally:
+            super().server_close()
+
+    @contextlib.contextmanager
+    def running_change(self) -> Iterator[None]:
+        """Let a change finish or clean up before the process ends."""
+        with self._changes:
+            self._running_changes += 1
+        try:
+            yield
+        finally:
+            with self._changes:
+                self._running_changes -= 1
+                self._changes.notify_all()
+
+    def _wait_for_changes(self) -> None:
+        deadline = time.monotonic() + self.change_shutdown_wait_seconds
+        with self._changes:
+            while self._running_changes and (left := deadline - time.monotonic()) > 0:
+                self._changes.wait(left)
+
+    def handle_error(self, request: object, client_address: object) -> None:
+        # A browser that closes a tab or skips in a recording is not an error.
+        if not isinstance(sys.exception(), (ConnectionError, TimeoutError)):
+            super().handle_error(request, client_address)
+
+    def project_snapshot(self) -> ProjectSnapshot:
+        """The validated project for reading, reused while its file is unchanged."""
+        identity = content_stat_identity(
+            (self.project_root / "project.json").stat(follow_symlinks=False)
+        )
+        cached = self._snapshot_cache
+        # load() names the problem when the directory is no longer private.
+        root_is_private = is_owner_private(self.project_root.stat(follow_symlinks=False))
+        if cached is None or cached[0] != identity or not root_is_private:
+            # Stat first: a change in between only causes one more load.
+            cached = (identity, ProjectStore(self.project_root).load())
+            self._snapshot_cache = cached
+        return cached[1]
 
     @property
     def origin(self) -> str:

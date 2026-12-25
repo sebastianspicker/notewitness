@@ -7,13 +7,15 @@ from pathlib import Path
 from typing import Any
 
 from notewitness.analysis.transcription.runtime import LocalTranscriptionRuntimeError
+from notewitness.projects.private_fs import trusted_absolute_path
 
 
 def project_root(value: str) -> Path:
     """Resolve either a project directory or its project document."""
 
     path = Path(value)
-    return path.parent if path.name == "project.json" else path
+    # Absolute, like ProjectStore, so that result paths stay relative to it.
+    return trusted_absolute_path(path.parent if path.name == "project.json" else path)
 
 
 def project_relative(project_root: Path, path: Path) -> str:

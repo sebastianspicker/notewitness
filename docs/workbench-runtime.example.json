@@ -8,7 +8,7 @@
     "model_license": "REPLACE-WITH-MODEL-LICENSE",
     "adapter_license": "REPLACE-WITH-WHISPER-LAUNCHER-LICENSE",
     "ffmpeg_license": "REPLACE-WITH-FFMPEG-LICENSE",
-    "language": "de",
+    "language": null,
     "beam_size": 5,
     "threads": 0,
     "device": "cpu",
@@ -23,7 +23,7 @@
         "stage": "activity_segmentation",
         "analysis_path": "/absolute/path/to/notewitness-provider-bridge",
         "adapter_version": "REPLACE-WITH-PANNS-REVISION",
-        "adapter_license": "MIT",
+        "adapter_license": "REPLACE-WITH-ADAPTER-LICENSE",
         "model_path": "/absolute/path/to/panns-checkpoint.pth",
         "model_license": "REPLACE-WITH-CHECKPOINT-LICENSE",
         "parameters": {
@@ -40,7 +40,7 @@
         "stage": "anonymous_diarization",
         "analysis_path": "/absolute/path/to/notewitness-provider-bridge",
         "adapter_version": "REPLACE-WITH-PYANNOTE-VERSION",
-        "adapter_license": "MIT",
+        "adapter_license": "REPLACE-WITH-ADAPTER-LICENSE",
         "model_path": "/absolute/path/to/speaker-diarization-community-1",
         "model_license": "CC-BY-4.0",
         "timeout_seconds": 3600
@@ -49,7 +49,7 @@
         "stage": "note_transcription",
         "analysis_path": "/absolute/path/to/notewitness-provider-bridge",
         "adapter_version": "REPLACE-WITH-BASIC-PITCH-VERSION",
-        "adapter_license": "Apache-2.0",
+        "adapter_license": "REPLACE-WITH-ADAPTER-LICENSE",
         "model_path": "/absolute/path/to/basic-pitch-model.tflite",
         "model_license": "Apache-2.0",
         "timeout_seconds": 3600
@@ -58,7 +58,7 @@
         "stage": "instrument_diarization",
         "analysis_path": "/absolute/path/to/notewitness-provider-bridge",
         "adapter_version": "REPLACE-WITH-PANNS-REVISION",
-        "adapter_license": "MIT",
+        "adapter_license": "REPLACE-WITH-ADAPTER-LICENSE",
         "model_path": "/absolute/path/to/panns-checkpoint.pth",
         "model_license": "REPLACE-WITH-CHECKPOINT-LICENSE",
         "parameters": {

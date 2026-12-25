@@ -299,22 +299,20 @@ class AnalysisBatch:
                 raise ValueError("Ready analysis batches require typed hypotheses.")
             if any(item.state is not AnalysisState.READY for item in self.hypotheses):
                 raise ValueError("Ready batches may contain only ready hypotheses.")
-        elif self.result.state in {AnalysisState.UNCERTAIN, AnalysisState.INCOMPLETE}:
+        elif self.result.state is AnalysisState.UNCERTAIN:
             if not self.hypotheses:
                 raise ValueError(
                     f"{self.result.state.value} batches require typed hypotheses."
                 )
-            if (
-                self.result.state is AnalysisState.UNCERTAIN
-                and not any(
-                    item.state in {AnalysisState.UNCERTAIN, AnalysisState.UNKNOWN}
-                    for item in self.hypotheses
-                )
+            if not any(
+                item.state in {AnalysisState.UNCERTAIN, AnalysisState.UNKNOWN}
+                for item in self.hypotheses
             ):
                 raise ValueError(
                     "Uncertain batches require at least one uncertain hypothesis."
                 )
-        elif self.hypotheses:
+        # A continuation chunk may cover a stretch with nothing to report.
+        elif self.result.state is not AnalysisState.INCOMPLETE and self.hypotheses:
             raise ValueError(
                 f"{self.result.state.value} batches cannot contain hypotheses."
             )
